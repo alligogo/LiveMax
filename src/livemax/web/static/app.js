@@ -1634,6 +1634,7 @@ const H_ITEMS = [
   ["retr", "재전송률 평균", (r) => r.server.retrans_avg, "%"],
   ["rtt", "유튜브 왕복 시간", (r) => r.server.rtt_avg, "ms"],
   ["mrc", "짧은 재연결 (1초 미만)", (r) => r.server.minor_reconnect ?? null, "번"],
+  ["music", "음악 묶음 CPU (1개)", (r) => r.server.procs?.music?.cpu ?? null, "%"],
   ["mslow", "짧은 밀림 (5초 미만)", (r) => r.server.minor_slow ?? null, "건"],
 ];
 
@@ -1738,6 +1739,10 @@ function renderHealth(root, d) {
         ...(ing.site_load && Object.keys(ing.site_load).length ? [["유튜브 지역", Object.entries(ing.site_load).map(([k, n]) => `${k} ${n}개` + (ing.site_target?.[k] != null ? ` (목표 ${ing.site_target[k]})` : "")).join(" · ")]] : []),
         ...(s.auto_moves ? [["막히기 전에 옮김", `${s.auto_moves}번 (밀림이 6초 넘어 다른 지역으로)`]] : []),
         ...(s.handoff_n ? [["재시작 공백", `평균 ${s.handoff_avg}초 · 최고 ${s.handoff_max}초 (${s.handoff_n}번 — 유튜브 연결은 유지)`]] : []),
+        // v2.30 오래 켜 두는 프로그램 — 1개 평균 (CPU 는 코어 1개 기준). 음악 묶음은 매일 갈아타 '가장 오래 켜진' 이 하루 안팎이어야 정상
+        ...(s.procs?.music ? [["음악 묶음", `1개당 CPU ${s.procs.music.cpu}% · 메모리 ${s.procs.music.rss}MB · ${s.procs.music.n}개 · 가장 오래 켜진 ${s.procs.music.age_h}시간`]] : []),
+        ...(s.procs?.relay ? [["중계기", `1개당 CPU ${s.procs.relay.cpu}% · 메모리 ${s.procs.relay.rss}MB · ${s.procs.relay.n}개 · 가장 오래 켜진 ${Math.round(s.procs.relay.age_h / 24)}일`]] : []),
+        ...((s.drains || []).length ? [["유튜브 서버 정리", s.drains.map((x) => `${hKst(x.ts)} ${x.site} · 라이브 ${x.lives}개 · 재연결 ${x.n}번 (최고 ${x.max_s}초)`).join(" / ")]] : []),
         ["라이브", s.lives_max ? (s.lives_avg < s.lives_max ? `${s.lives_max}개 송출 (평균 ${s.lives_avg})` : `${s.lives_max}개 송출`) : `평균 ${s.lives_avg}개 송출`]]
         .map(([k, v]) => h("div", {}, h("span", {}, k), h("b", {}, v)))));
   // 길 추적 (E, v2.23): 그날 왕복이 튄 순간 저장한 mtr — 막힌 곳이 OVH 안·중간 통신사·구글 입구 중 어디인지

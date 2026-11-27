@@ -40,6 +40,8 @@ from .paths import Paths
 from .state import read_json, write_json_atomic
 
 log = logging.getLogger("livemax.supervisor")
+GROUP_REFRESH_AGE_S = 12 * 3600  # v2.30 음악 묶음 매일 갈아타기: 켜진 지 이만큼 지난 묶음만 (업데이트 직후 묶음은 그날 건너뜀)
+GROUP_REFRESH_LEAD_S = 120       # 그 묶음 첫 라이브의 일일 재시작 이만큼 전에 새 묶음을 미리 켜 둔다 (재시작 때 바로 붙게)
 GROUP_ADD_GRACE_S = 20  # 묶음에 올리라고 한 뒤 이만큼 지나도 소리가 안 나오면 그 라이브만 단독 프로그램으로
 
 
@@ -320,6 +322,10 @@ class LiveProc:
             if audio_url is None:
                 self.set(state="error", message="오디오 준비 안 됨 (음악 폴더 확인)")
                 return False
+            try:  # v2.30: 이 ffmpeg 가 붙은 음악 프로그램 (매일 갈아타기 — 옛 묶음에 붙은 라이브가 없어지면 옛 묶음을 끈다)
+                self.audio_port = int(audio_url.split("://", 1)[1].split("/", 1)[0].rsplit(":", 1)[1])
+            except (IndexError, ValueError):
+                self.audio_port = None
 
             base = (live.output_url or settings["output"]["default_url"]).rstrip("/")
             rcfg = settings["output"]["tls_relay"]
@@ -609,6 +615,15 @@ class Supervisor:
         self._glock = threading.Lock()
         self._alock = threading.Lock()
         self._gmap: dict[str, str] = {}  # 라이브 id → 묶음 이름 (한 번 정하면 LiveMax 가 다시 켜질 때까지 그대로)
+        # v2.30: 지난번에 갈아타며 남은 묶음 파일(ch-ch1.g3.*)은 지운다 — 다시 켜지면 첫 묶음 이름부터 쓴다
+        try:
+            import re as _re
+
+            for f in paths.run_dir.glob("*.g*.*"):
+                if _re.search(r"\.g\d+\.(members\.json|group\.liq|group\.tmp|members\.tmp)$", f.name):
+                    f.unlink(missing_ok=True)
+        except OSError:
+            pass
         self._gch: dict[str, str] = {}   # 라이브 id → 자리를 잡을 때의 채널 (채널이 바뀌면 자리를 다시 잡는다)
         self._mass_slow_at = 0.0
         self.lock = threading.RLock()
@@ -921,8 +936,79 @@ class Supervisor:
                 p._kill(p.audio)
         for g in list(self.groups.values()):
             LiveProc._kill(g.get("proc"))
+            if g.get("old"):
+                LiveProc._kill(g["old"].get("proc"))
 
     # ---------------------------------------------------------------- 음악 묶음 (무중단, DESIGN 11-F)
+    @staticmethod
+    def _fkey(key: str, g: dict) -> str:
+        """그 묶음 프로그램의 파일 이름 (v2.30): 처음 것은 묶음 이름 그대로, 매일 갈아탄 새 것은 'ch-ch1.g3'."""
+        return key if not g.get("gen") else f"{key}.g{g['gen']}"
+
+    def _drop_old(self, key: str, g: dict, why: str) -> None:
+        old = g.pop("old", None)
+        if not old:
+            return
+        LiveProc._kill(old.get("proc"))
+        for f in (liquidsoap.members_path(self.paths, old["fkey"]), self.paths.run_dir / f"{old['fkey']}.group.liq"):
+            if old["fkey"] != self._fkey(key, g):
+                f.unlink(missing_ok=True)
+        log.info("음악 묶음 %s: 옛 프로그램(포트 %s) 끔 — %s", key, old.get("port"), why)
+
+    def _group_refresh_tick(self, now: float) -> None:
+        """v2.30 음악 묶음 매일 갈아타기 (끊김 추가 없음): Liquidsoap 은 오래 켜 두면 조금씩 무거워진다
+        (11-28 실측: 9.5일에 묶음당 CPU 약 5% → 11%, 메모리 130 → 190MB). 그 묶음 첫 라이브의 일일 재시작 2분 전에
+        새 묶음을 새 포트로 켜 두면, 재시작하는 라이브의 새 ffmpeg 가 새 묶음에 붙는다 (공백은 원래 재시작 그대로).
+        옛 묶음은 붙은 라이브가 없어지면 끈다 — 재시작을 건너뛴 라이브(타이머)가 남아 있으면 그때까지 둔다."""
+        if not self.shared_audio:
+            return
+        sched = self.restart_schedule()
+        today = datetime.now(timezone.utc)
+        start_keys = []
+        with self._glock:
+            for key, g in list(self.groups.items()):
+                old = g.get("old")
+                if old:  # 옛 묶음: 송출 중인 라이브가 아무도 안 붙어 있으면 끔
+                    pr = old.get("proc")
+                    users = [lid for lid, k in self._gmap.items() if k == key and self.procs.get(lid) is not None
+                             and self.procs[lid].desired and getattr(self.procs[lid], "audio_port", None) == old["port"]]
+                    if pr is None or pr.poll() is not None:
+                        self._drop_old(key, g, "옛 프로그램이 이미 꺼짐" + (f" (붙어 있던 라이브 {', '.join(users)} 는 다시 붙음)" if users else ""))
+                    elif not users:
+                        self._drop_old(key, g, "라이브가 모두 새 묶음으로 옮김")
+                    continue
+                pr = g.get("proc")
+                if pr is None or pr.poll() is not None or now - float(g.get("started") or now) < GROUP_REFRESH_AGE_S:
+                    continue
+                due = []
+                for lid, k in self._gmap.items():
+                    p = self.procs.get(lid)
+                    lv = self.store.get(lid) if k == key else None
+                    if lv is None or p is None or not p.desired or lid not in sched:
+                        continue
+                    h, m = divmod(int(sched[lid]) % 1440, 60)
+                    t = today.replace(hour=h, minute=m, second=0, microsecond=0).timestamp()
+                    if t + 1800 < now:
+                        t += 86400
+                    if self.done_today.get(lid) == today.date().isoformat() and t <= now + 1800:
+                        continue  # 오늘 이미 재시작함
+                    if t - now > GROUP_REFRESH_LEAD_S:
+                        continue  # 아직 멂 (세션 파일은 가까울 때만 읽는다)
+                    end = lv.timer_end_at(self.session(lid).get("started_at"))
+                    if end and end - now < 26 * 3600:
+                        continue  # 타이머로 곧 끝날 방송은 일일 재시작을 건너뜀 — 그 라이브는 옛 묶음에 남는다
+                    due.append(t)
+                if due and 0 <= min(due) - now <= GROUP_REFRESH_LEAD_S:
+                    old_fkey = self._fkey(key, g)
+                    g["old"] = {"proc": pr, "port": g["port"], "fkey": old_fkey, "inst": dict(g["inst"]), "since": now}
+                    g["gen"] = int(g.get("gen") or 0) + 1
+                    g["proc"], g["port"], g["inst"], g["fails"], g["next_try"] = None, tls_relay.free_port(), {}, 0, 0.0
+                    start_keys.append(key)
+                    log.info("음악 묶음 %s: 매일 갈아타기 — 새 프로그램을 포트 %d 로 켬 (옛 포트 %s, 켜진 지 %.1f시간). "
+                             "라이브가 일일 재시작 때 하나씩 옮겨 가고, 다 옮기면 옛 것을 끔",
+                             key, g["port"], g["old"]["port"], (now - float(g.get("started") or now)) / 3600)
+        if start_keys:
+            self.groups_tick()
     def group_max(self) -> int:
         try:
             return max(1, int(self.settings.get("audio_group_max") or liquidsoap.GROUP_MAX_DEFAULT))
@@ -1011,13 +1097,22 @@ class Supervisor:
         inst = g["inst"].get(live_id)
         pr = g.get("proc")
         if not inst or inst["sig"] != liquidsoap.audio_sig(lv) or pr is None or pr.poll() is not None:
-            return None
+            return self._old_audio_url(g, live_id, liquidsoap.audio_sig(lv)) if g.get("old") else None
         mount = f"{inst['token']}.aac"
         if not inst["ready"]:
             if not self._mount_ok(g["port"], mount):
-                return None
+                return self._old_audio_url(g, live_id, inst["sig"])
             inst["ready"] = True
         return f"http://127.0.0.1:{g['port']}/{mount}"
+
+    def _old_audio_url(self, g: dict, live_id: str, sig: str) -> str | None:
+        """갈아타는 중 새 묶음에 이 라이브 소리가 아직 안 나오면 옛 묶음 주소로 (v2.30 — 재시작 공백이 늘지 않게. 다음 날 옮김)."""
+        old = g.get("old") or {}
+        oi = (old.get("inst") or {}).get(live_id)
+        pr = old.get("proc")
+        if oi and oi.get("sig") == sig and oi.get("ready") and pr is not None and pr.poll() is None:
+            return f"http://127.0.0.1:{old['port']}/{oi['token']}.aac"
+        return None
 
     def _group_wait(self, key: str, proc: subprocess.Popen) -> None:
         """묶음 프로그램이 죽으면 5초 주기를 기다리지 않고 바로 다시 띄운다 — ffmpeg 가 다시 붙기를 시도하는 동안(약 26초) 안에
@@ -1052,8 +1147,10 @@ class Supervisor:
                 members.setdefault(gmap[lv.id], []).append(lv)
             for key in list(self.groups):
                 if key not in members:
-                    LiveProc._kill(self.groups.pop(key).get("proc"))
-                    liquidsoap.members_path(self.paths, key).unlink(missing_ok=True)
+                    g0 = self.groups.pop(key)
+                    LiveProc._kill(g0.get("proc"))
+                    self._drop_old(key, g0, "묶음이 없어짐")
+                    liquidsoap.members_path(self.paths, self._fkey(key, g0)).unlink(missing_ok=True)
             backoff = self.settings["supervisor"]["restart_backoff_seconds"]
             for key, lives in members.items():
                 g = self.groups.setdefault(key, {"proc": None, "port": None, "seq": 0, "inst": {}, "fails": 0,
@@ -1076,9 +1173,10 @@ class Supervisor:
                     if pr is not None:
                         LiveProc._kill(pr)
                         g["proc"] = None
+                    self._drop_old(key, g, "송출 중인 라이브 없음")
                     if inst:
                         inst.clear()
-                        liquidsoap.write_members(self.paths, key, [])
+                        liquidsoap.write_members(self.paths, self._fkey(key, g), [])
                     continue
                 # 항목 맞추기: 없어진 라이브·설정이 바뀐 라이브는 내리고, 송출하려는 라이브는 (새 이름으로) 올린다.
                 # 정지한 라이브의 항목은 그대로 둔다 — 다시 시작하면 바로 붙고, 내려도 찌꺼기가 남아 이득이 없다
@@ -1107,12 +1205,12 @@ class Supervisor:
                             entries.append(liquidsoap.member_entry(lv, self.paths, inst[lv.id]["token"], g["port"]))
                         except ValueError as e:
                             log.error("음악 묶음 %s: %s 를 넣을 수 없음 — %s", key, lv.id, e)
-                if liquidsoap.write_members(self.paths, key, entries) and pr is not None:
+                if liquidsoap.write_members(self.paths, self._fkey(key, g), entries) and pr is not None:
                     log.info("음악 묶음 %s 구성 변경 — 다시 켜지 않고 반영 (%s)", key, ", ".join(e["id"] for e in entries))
                 if pr is None:
                     if now < g["next_try"]:
                         continue
-                    path = liquidsoap.write_dynamic(self.paths, self.settings, key)
+                    path = liquidsoap.write_dynamic(self.paths, self.settings, self._fkey(key, g), log_key=key)
                     g["proc"] = subprocess.Popen([LIQUIDSOAP, *LIQUIDSOAP_ARGS, str(path)], stdin=subprocess.DEVNULL,
                                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     g["started"] = now
@@ -1123,7 +1221,7 @@ class Supervisor:
                              ", ".join(e["live"] for e in entries))
                     continue
                 # 보험: 올리라고 한 지 한참인데 소리가 안 나오는 라이브는 단독 프로그램으로 뺀다 (기존 묶음은 그대로)
-                if now - g["started"] > GROUP_ADD_GRACE_S and not key.startswith("solo-"):
+                if now - g["started"] > GROUP_ADD_GRACE_S and not key.startswith("solo-") and not g.get("old"):  # 갈아타는 중엔 옛 묶음이 받침
                     for lv in on_air:
                         i = inst.get(lv.id)
                         if i and not i["ready"] and now - i["since"] > GROUP_ADD_GRACE_S:
@@ -1222,6 +1320,10 @@ class Supervisor:
                     self._rebalance(now)
             except Exception:  # noqa: BLE001
                 log.exception("수신 IP 옮기기 실패")
+            try:
+                self._group_refresh_tick(now)
+            except Exception:  # noqa: BLE001
+                log.exception("음악 묶음 갈아타기 실패")
             if self.shared_audio:
                 try:
                     self.groups_tick()

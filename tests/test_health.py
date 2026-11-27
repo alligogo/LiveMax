@@ -164,8 +164,10 @@ def test_v229_short_reconnects_counted_apart_and_summary_line(paths, settings):
     s = rep["server"]
     assert (s["minor_reconnect"], s["minor_slow"]) == (30, 1)
     assert rep["causes"] == {"유튜브 지역 A (2ms대) 서버가 연결을 끊음": 2}
+    # v2.30: 한 IP 에 몰린 짧은 재연결 30번(라이브 30개)은 '서버 정리 1번' 으로 묶여 보인다
+    hm = health.datetime.fromtimestamp(t, health.KST).strftime("%H:%M")
     assert rep["summary"] == ("시청자 영향 없음 · 작은 끊김 2건(최대 2.4초) · 원인: 유튜브 지역 A (2ms대) 서버가 연결을 끊음"
-                              " · 짧은 재연결 30번(1초 미만)")
+                              f" · 유튜브 지역 A (2ms대) 서버 정리 1번({hm} · 라이브 30개 · 모두 0.5초 미만)")
     assert health.message(rep)[1].startswith(rep["summary"])
     with db.session(paths.db) as c:
         old = dict(rep)
@@ -173,3 +175,29 @@ def test_v229_short_reconnects_counted_apart_and_summary_line(paths, settings):
         old["day"] = "2026-11-01"
         health.store(c, old)
         assert health.days(c)[0]["summary"] == rep["summary"]  # 예전에 저장된 날도 한 줄 요약
+
+
+def test_v230_server_drain_grouped_and_proc_stats(paths, settings):
+    """v2.30: 한 수신 IP 에서 몰린 짧은 재연결(11-19 15:50 86번)은 '유튜브 서버 정리 1번' 으로 — 나머지만 '짧은 재연결 N번'.
+    음악 묶음·중계기 1개 평균 CPU·메모리·켜진 시간 (5분 기록)."""
+    end = time.time()
+    site_of = {"74.125.197.134": "지역 A (2ms대)"}
+    with db.session(paths.db) as c:
+        _metrics(c, end - 86400, end)
+        t = end - 8 * 3600
+        for i in range(60):  # 30분 동안 라이브 40개, 30초 간격
+            _ins(c, t + i * 30, f"live{i % 40}", "reconnect", sec=0.2 + (i % 3) * 0.1, peer="74.125.197.134")
+        for i in range(3):  # 따로 떨어진 평소 재연결 3번
+            _ins(c, t + 7200 + i * 3600, f"live{i}", "reconnect", sec=0.25, peer="142.250.139.134")
+        for i in range(12):
+            c.execute("INSERT INTO metrics_proc(ts, kind, n, cpu, rss, age_h) VALUES (?,?,?,?,?,?)",
+                      (end - 3600 + i * 300, "music", 5, 5.0 + i * 0.1, 130.0, 2.0 + i / 12))
+            c.execute("INSERT INTO metrics_proc(ts, kind, n, cpu, rss, age_h) VALUES (?,?,?,?,?,?)",
+                      (end - 3600 + i * 300, "relay", 50, 0.9, 19.5, 240.0))
+        rep = health.compute(c, settings, end, ingest={"site_of": site_of})
+    s = rep["server"]
+    assert len(s["drains"]) == 1 and s["drains"][0]["lives"] == 40 and s["drains"][0]["n"] == 60 and s["drains"][0]["max_s"] == 0.4
+    assert rep["summary"].endswith("유튜브 지역 A (2ms대) 서버 정리 1번(" + health.datetime.fromtimestamp(t, health.KST).strftime("%H:%M")
+                                   + " · 라이브 40개 · 모두 0.5초 미만) · 짧은 재연결 3번(1초 미만)")
+    assert s["procs"]["music"]["n"] == 5 and abs(s["procs"]["music"]["cpu"] - 5.55) < 0.01 and s["procs"]["music"]["age_h"] == 2.9
+    assert s["procs"]["relay"]["rss"] == 20 and s["procs"]["relay"]["age_h"] == 240.0

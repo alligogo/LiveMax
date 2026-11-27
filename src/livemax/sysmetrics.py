@@ -149,6 +149,18 @@ def proc_rss_mb(pid: int) -> float | None:
         return None
 
 
+def proc_age_s(pid: int) -> float | None:
+    """프로세스가 켜진 지 몇 초 (v2.30)."""
+    try:
+        with open(f"/proc/{pid}/stat") as f:
+            data = f.read()
+        start = int(data[data.rindex(")") + 2:].split()[19]) / CLK_TCK
+        with open("/proc/uptime") as f:
+            return max(0.0, float(f.read().split()[0]) - start)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
 def pid_alive(pid: int | None) -> bool:
     return bool(pid) and Path(f"/proc/{pid}").exists()
 

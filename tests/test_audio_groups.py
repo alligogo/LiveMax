@@ -287,3 +287,109 @@ def test_group_log_view_filters_and_names(client, paths, settings):
     assert "01:00:08 ▶ Last Summer Scent" in t and "Other Song" not in t
     t1 = client.get("/api/logs", params={"name": "audio-live1"}).json()["text"]
     assert "song-a" in t1 and "song-b" not in t1 and "catchup" not in t1
+
+
+@pytest.mark.skipif(not HAS, reason="liquidsoap/ffmpeg 미설치")
+def test_daily_group_refresh_moves_lives_without_audio_gap(paths, settings):
+    """v2.30 음악 묶음 매일 갈아타기: 첫 라이브 재시작 2분 전에 새 묶음을 새 포트로 켜고, 재시작한 라이브만 새 묶음에 붙는다.
+    아직 안 옮긴 라이브의 소리는 옛 묶음에서 그대로 나오고, 모두 옮기면 옛 묶음을 끈다. 새 묶음이 아직이면 옛 주소를 준다."""
+    from datetime import datetime, timedelta, timezone
+
+    _songs(paths)
+    sup, _store = _sup(paths, settings, 2)
+    ffs = []
+    try:
+        for lid in ("live1", "live2"):
+            sup.proc(lid).desired = True
+        sup.groups_tick()
+        g = sup.groups["ch-ch1"]
+        a_proc, a_port = g["proc"], g["port"]
+        vid = _video(paths)  # 한 번만 만든다 (송출 중인 ffmpeg 가 읽는 파일을 덮어쓰지 않게)
+        sinks = {}
+        for lid in ("live1", "live2"):
+            url = _wait(lambda: sup.audio_url(lid))
+            assert url and f":{a_port}/" in url
+            sinks[lid] = _Sink()
+            ffs.append(subprocess.Popen(ffmpeg_cmd.build(vid, url, f"tcp://127.0.0.1:{sinks[lid].port}",
+                                                         extra_out=["-flush_packets", "0"]),
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL))
+            sup.proc(lid).audio_port = a_port
+        assert all(_wait(lambda s=s: s.a > 50) for s in sinks.values())
+        # 아직 갈아탈 때가 아님: 켜진 지 12시간이 안 됨
+        due = datetime.now(timezone.utc) + timedelta(seconds=60)
+        sup.restart_schedule = lambda: {"live1": due.hour * 60 + due.minute, "live2": (due.hour * 60 + due.minute + 2) % 1440}
+        sup._group_refresh_tick(time.time())
+        assert not g.get("old")
+        g["started"] = time.time() - 13 * 3600
+        sup._group_refresh_tick(time.time())
+        assert g.get("old") and g["old"]["port"] == a_port and g["port"] != a_port and g["proc"] is not None
+        b_port = g["port"]
+        assert f":{a_port}/" in sup.audio_url("live1")  # 새 묶음이 아직 소리를 안 내면 옛 주소 (재시작 공백이 늘지 않게)
+        url_b = _wait(lambda: (u := sup.audio_url("live1")) and f":{b_port}/" in u and u)
+        assert url_b
+        # live1 재시작 → 새 묶음에 붙음. live2 는 옛 묶음에서 계속
+        sinks["live2"].max_a_gap = 0.0
+        ffs[0].kill()
+        sinks["live1"] = _Sink()
+        ffs[0] = subprocess.Popen(ffmpeg_cmd.build(vid, url_b, f"tcp://127.0.0.1:{sinks['live1'].port}", extra_out=["-flush_packets", "0"]),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        sup.proc("live1").audio_port = b_port
+        assert _wait(lambda: sinks["live1"].a > 50)
+        sup._group_refresh_tick(time.time())
+        assert g.get("old") and a_proc.poll() is None  # live2 가 아직 옛 묶음에 붙어 있어 안 끔
+        assert sinks["live2"].audio_flowing() and sinks["live2"].max_a_gap < 1.5, sinks["live2"].max_a_gap
+        # live2 도 재시작 → 옛 묶음 끔
+        url_b2 = _wait(lambda: (u := sup.audio_url("live2")) and f":{b_port}/" in u and u)
+        ffs[1].kill()
+        sinks["live2"] = _Sink()
+        ffs[1] = subprocess.Popen(ffmpeg_cmd.build(vid, url_b2, f"tcp://127.0.0.1:{sinks['live2'].port}", extra_out=["-flush_packets", "0"]),
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+        sup.proc("live2").audio_port = b_port
+        assert _wait(lambda: sinks["live2"].a > 50)
+        sinks["live1"].max_a_gap = 0.0
+        sup._group_refresh_tick(time.time())
+        assert not g.get("old") and _wait(lambda: a_proc.poll() is not None, timeout=10)
+        assert not liquidsoap.members_path(paths, "ch-ch1").exists() and liquidsoap.members_path(paths, "ch-ch1.g1").exists()
+        assert sinks["live1"].audio_flowing() and sinks["live1"].max_a_gap < 1.5  # 옛 묶음을 꺼도 새 묶음 라이브는 그대로
+        assert (paths.logs / "audio-g-ch-ch1.log").exists()  # 로그는 같은 파일에 이어서
+        # 하루에 한 번만: 방금 켠 새 묶음은 12시간이 안 됐으므로 다시 갈아타지 않음
+        sup._group_refresh_tick(time.time())
+        assert not g.get("old") and g["port"] == b_port
+    finally:
+        _stop(sup, *ffs)
+
+
+def test_group_refresh_skips_timer_lives_and_far_restarts(paths, settings):
+    """갈아타기는 그 묶음 라이브의 재시작이 2분 안일 때만, 타이머로 재시작을 건너뛸 라이브만 남았으면 안 함 (옮길 라이브가 없음)."""
+    from datetime import datetime, timedelta, timezone
+
+    sup, store = _sup(paths, settings, 1)
+    calls = []
+    sup.groups_tick = lambda: calls.append(1)
+    sup.proc("live1").desired = True
+    sup._gmap = {"live1": "ch-ch1"}
+
+    class P:
+        pid = 1
+
+        def poll(self):
+            return None
+
+    sup.groups = {"ch-ch1": {"proc": P(), "port": 9000, "inst": {}, "started": time.time() - 13 * 3600, "gen": 0}}
+    far = datetime.now(timezone.utc) + timedelta(minutes=10)
+    sup.restart_schedule = lambda: {"live1": far.hour * 60 + far.minute}
+    sup._group_refresh_tick(time.time())
+    assert not sup.groups["ch-ch1"].get("old") and not calls  # 10분 뒤 — 아직
+    near = datetime.now(timezone.utc) + timedelta(seconds=90)
+    sup.restart_schedule = lambda: {"live1": near.hour * 60 + near.minute}
+    lv = store.get("live1")
+    lv.timer_mode, lv.timer_minutes = "duration", 600
+    store.save(lv)
+    sup._write_session("live1", started_at=time.time() - 60)
+    sup._group_refresh_tick(time.time())
+    assert not sup.groups["ch-ch1"].get("old") and not calls  # 타이머 방송 — 재시작 안 함 → 갈아탈 필요 없음
+    lv.timer_mode = "off"
+    store.save(lv)
+    sup._group_refresh_tick(time.time())
+    g = sup.groups["ch-ch1"]
+    assert g.get("old") and g["old"]["port"] == 9000 and g["gen"] == 1 and calls == [1]

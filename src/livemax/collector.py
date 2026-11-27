@@ -115,6 +115,10 @@ class Collector:
                 conn.execute("BEGIN")
                 conn.executemany("INSERT INTO metrics_live(ts, live_id, state, speed, cpu_pct, rss_mb, out_time_s,"
                                  " kbps_in, kbps_out, delay_s) VALUES (?,?,?,?,?,?,?,?,?,?)", live_rows)
+                try:
+                    self._proc_sample(conn, now, snap)
+                except Exception:  # noqa: BLE001 — 참고용 숫자가 수집을 막지 않게
+                    log.debug("프로그램별 기록 실패", exc_info=True)
                 conn.execute("INSERT INTO net_metrics(ts, retrans_pct, rtt_avg, rtt_max, per_ip) VALUES (?,?,?,?,?)",
                              (now, retrans, self.latest_net["rtt_avg"], self.latest_net["rtt_max"],
                               json.dumps(self.latest_net["per_ip"])))
@@ -163,6 +167,44 @@ class Collector:
             self.day_low.update(config.day_start(self.settings, now), capacity.max_guess(cap, len(planned)), now)
         except Exception:  # noqa: BLE001 — 표시용 숫자가 수집을 막지 않게
             log.debug("최소기준 계산 실패", exc_info=True)
+
+    PROC_EVERY_S = 300
+
+    def _proc_sample(self, conn, now: float, snap: dict) -> None:
+        """v2.30: 음악 묶음·중계기 1개 평균 CPU(코어 1개 기준 %)·메모리·켜진 시간 — 5분마다. 오래 켜 두면 무거워지는지 본다
+        (11-28: 음악 묶음이 9.5일에 CPU 5% → 11% · 그래서 매일 갈아타기)."""
+        if now - getattr(self, "_proc_at", 0.0) < self.PROC_EVERY_S:
+            return
+        self._proc_at = now
+        prev = getattr(self, "_proc_prev", {})
+        cur: dict[int, tuple[int, float]] = {}
+        kinds: dict[str, list[int]] = {"music": [], "relay": []}
+        for g in list(getattr(self.sup, "groups", {}).values()):
+            for pr in (g.get("proc"), (g.get("old") or {}).get("proc")):
+                if pr is not None and pr.poll() is None:
+                    kinds["music"].append(pr.pid)
+        kinds["relay"] = [s.get("relay_pid") for s in snap.values() if s.get("relay_pid")]
+        rows = []
+        for kind, pids in kinds.items():
+            cpus, rss, ages = [], [], []
+            for pid in pids:
+                t = sysmetrics.proc_cpu_ticks(pid)
+                if t is None:
+                    continue
+                cur[pid] = (t, now)
+                if pid in prev and now > prev[pid][1]:
+                    cpus.append(100.0 * (t - prev[pid][0]) / sysmetrics.CLK_TCK / (now - prev[pid][1]))
+                r, a = sysmetrics.proc_rss_mb(pid), sysmetrics.proc_age_s(pid)
+                if r is not None:
+                    rss.append(r)
+                if a is not None:
+                    ages.append(a)
+            if cpus:
+                rows.append((now, kind, len(pids), round(sum(cpus) / len(cpus), 2), round(sum(rss) / len(rss), 1) if rss else None,
+                             round(max(ages) / 3600, 1) if ages else None))
+        self._proc_prev = cur
+        if rows:
+            conn.executemany("INSERT INTO metrics_proc(ts, kind, n, cpu, rss, age_h) VALUES (?,?,?,?,?,?)", rows)
 
     def _cpu(self, pid, dt, default):
         if not sysmetrics.pid_alive(pid):

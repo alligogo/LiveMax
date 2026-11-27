@@ -24,6 +24,11 @@ CREATE TABLE IF NOT EXISTS metrics_system (
     lives_running INTEGER
 );
 CREATE INDEX IF NOT EXISTS ix_ms_ts ON metrics_system(ts);
+-- v2.30: 오래 켜 두는 프로그램(음악 묶음·중계기)이 늙는지 — 5분마다 종류별 1개 평균 (코어 1개 기준 CPU %, 메모리 MB)
+CREATE TABLE IF NOT EXISTS metrics_proc (
+    ts REAL NOT NULL, kind TEXT NOT NULL, n INTEGER, cpu REAL, rss REAL, age_h REAL
+);
+CREATE INDEX IF NOT EXISTS ix_mp_ts ON metrics_proc(ts);
 
 -- 7.2 라이브별 지표
 CREATE TABLE IF NOT EXISTS metrics_live (

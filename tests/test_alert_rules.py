@@ -259,3 +259,29 @@ def test_rebalance_sends_one_planned_move_per_minute(paths, settings):
     assert not q.move_at  # live2 옮김이 아직 끝나지 않음
     p._relay_event({"event": "reconnect", "gap": 0.3, "planned": True})
     assert p.snapshot()["restarts"][-1]["reason"].startswith("대피 뒤 되돌리기 · 유튜브 IP 옮김")
+
+
+def test_proc_sample_records_music_and_relay(paths, settings):
+    """v2.30: 수집기가 5분마다 음악 묶음·중계기 1개 평균 CPU·메모리·켜진 시간을 남긴다 (첫 번째는 기준점만)."""
+    import subprocess as sp
+
+    from livemax import collector
+
+    sup, sent = _sup(paths, settings)
+    music = sp.Popen(["sleep", "30"])
+    relay = sp.Popen(["sleep", "30"])
+    try:
+        sup.groups = {"ch-ch1": {"proc": music, "old": None}}
+        col = collector.Collector(paths, settings, sup)
+        snap = {"live1": {"relay_pid": relay.pid}}
+        with db.session(paths.db) as c:
+            col._proc_sample(c, 1000.0, snap)
+            assert c.execute("SELECT COUNT(*) FROM metrics_proc").fetchone()[0] == 0  # 기준점만
+            col._proc_sample(c, 1100.0, snap)  # 5분 안 됨 → 건너뜀
+            col._proc_sample(c, 1300.0, snap)
+            rows = {r[0]: r[1:] for r in c.execute("SELECT kind, n, cpu, rss, age_h FROM metrics_proc")}
+        assert set(rows) == {"music", "relay"} and rows["music"][0] == 1 and rows["relay"][0] == 1
+        assert rows["music"][1] is not None and rows["music"][2] is not None and rows["music"][3] is not None
+    finally:
+        music.kill()
+        relay.kill()

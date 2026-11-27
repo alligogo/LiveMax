@@ -27,6 +27,7 @@ KST = timezone(timedelta(hours=9))
 KEEP_DAYS = 10
 DEFAULTS = {"time_kst": "07:00", "notify_mode": "daily", "warn_s": 5, "crit_s": 8}
 OURS_BOOT_S, OURS_RESTART_S, CLUSTER_S = 300, 90, 90
+DRAIN_GAP_S, DRAIN_MIN_N, DRAIN_MIN_LIVES = 180, 10, 5  # v2.30 서버 정리: 같은 IP 짧은 재연결이 3분 안 간격으로 10번·라이브 5개 이상
 
 
 def cfg(settings: dict) -> dict:
@@ -127,6 +128,30 @@ def compute(conn, settings: dict, end: float, version: str = "", names: dict | N
     cpus = [float(x["cpu_pct"] or 0) for x in m]
     cpu5 = [sum(cpus[i:i + 20]) / len(cpus[i:i + 20]) for i in range(0, max(1, len(cpus) - 19))] if cpus else []
     steals = [float(x["steal_pct"] or 0) for x in m]
+    # v2.30 오래 켜 두는 프로그램(음악 묶음·중계기) 1개 평균 — 늙는지 (매일 갈아타기 효과 확인)
+    procs: dict[str, dict] = {}
+    try:
+        for kind, n, cpu, rss, age in conn.execute(
+                "SELECT kind, AVG(n), AVG(cpu), AVG(rss), MAX(age_h) FROM metrics_proc WHERE ts >= ? AND ts < ? GROUP BY kind", (start, end)):
+            procs[kind] = {"n": round(n or 0), "cpu": round(cpu or 0, 2), "rss": round(rss or 0), "age_h": round(age or 0, 1)}
+    except Exception:  # noqa: BLE001 — 예전 DB
+        procs = {}
+    # v2.30 유튜브 '서버 정리': 한 수신 IP 에서 짧은 재연결이 몰려 일어남 (11-18 06:23 · 11-19 15:50 — 몇 초~몇십 초 간격으로
+    # 라이브를 하나씩 끊었다 받음, 모두 0.5초 미만). 숫자 대신 사건 하나로 보여 준다 (짧은 재연결 104번 → 서버 정리 1번)
+    drains: list[dict] = []
+    quick = sorted((r for r in evs if r["kind"] == "reconnect" and r["sev"] == "minor" and r["peer"]), key=lambda r: (r["peer"], r["ts"]))
+    run: list = []
+    for r in quick + [None]:
+        if run and (r is None or r["peer"] != run[-1]["peer"] or r["ts"] - run[-1]["ts"] > DRAIN_GAP_S):
+            lives_ = {x["live_id"] for x in run}
+            if len(run) >= DRAIN_MIN_N and len(lives_) >= DRAIN_MIN_LIVES:
+                p0 = run[0]["peer"]
+                drains.append({"ts": run[0]["ts"], "peer": p0, "site": site_of.get(p0, f"IP {p0}"), "n": len(run), "lives": len(lives_),
+                               "max_s": round(max(float(x["sec"] or 0) for x in run), 2), "dur_s": round(run[-1]["ts"] - run[0]["ts"])})
+            run = []
+        if r is not None:
+            run.append(r)
+    drains.sort(key=lambda x: x["ts"])
     nm = [dict(r) for r in conn.execute("SELECT retrans_pct, rtt_avg, per_ip FROM net_metrics WHERE ts >= ? AND ts < ?",
                                         (start, end)).fetchall()]
     rts = [float(x["retrans_pct"]) for x in nm if x["retrans_pct"] is not None]
@@ -156,6 +181,7 @@ def compute(conn, settings: dict, end: float, version: str = "", names: dict | N
         "minor_reconnect": sum(1 for r in evs if r["sev"] == "minor" and r["kind"] == "reconnect"),
         "minor_slow": sum(1 for r in evs if r["sev"] == "minor" and r["kind"] == "slow"),
         "auto_moves": sum(1 for r in evs if r["kind"] == "auto_move"),
+        "procs": procs, "drains": drains, "drain_reconnects": sum(d_["n"] for d_ in drains),
         "handoff_n": len(handoffs), "handoff_avg": round(sum(handoffs) / len(handoffs), 1) if handoffs else None,
         "handoff_max": round(max(handoffs), 1) if handoffs else None,
         "ours": sum(1 for r in evs if r["sev"] == "ours"), "ingest": ingest or {},
@@ -233,6 +259,10 @@ def store(conn, rep: dict) -> None:
     cut = time.time() - (KEEP_DAYS + 1) * 86400  # 원본 사건·경로 측정도 11일만
     conn.execute("DELETE FROM incidents WHERE ts < ?", (cut,))
     conn.execute("DELETE FROM net_metrics WHERE ts < ?", (cut,))
+    try:
+        conn.execute("DELETE FROM metrics_proc WHERE ts < ?", (cut,))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def days(conn) -> list[dict]:
@@ -276,8 +306,12 @@ def summary_line(rep: dict) -> str:
             f" · 그중 자동 대피 {c['rescued']}" if c.get("rescued") else "") + top
     else:
         line = "시청자 영향 없음 · 끊김 없음"
-    if s.get("minor_reconnect"):
-        line += f" · 짧은 재연결 {s['minor_reconnect']}번(1초 미만)"
+    for d_ in s.get("drains") or []:  # v2.30 몰린 짧은 재연결은 사건 하나로
+        t = datetime.fromtimestamp(d_["ts"], KST).strftime("%H:%M")
+        line += f" · 유튜브 {d_['site']} 서버 정리 1번({t} · 라이브 {d_['lives']}개 · 모두 {max(0.5, -(-d_['max_s'] * 10 // 1) / 10)}초 미만)"
+    rest = int(s.get("minor_reconnect") or 0) - int(s.get("drain_reconnects") or 0)
+    if rest > 0:
+        line += f" · 짧은 재연결 {rest}번(1초 미만)"
     if c.get("ours_program"):
         line += f" · 우리 프로그램 원인 {c['ours_program']}건 (확인 필요)"
     return line

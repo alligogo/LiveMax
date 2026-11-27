@@ -357,8 +357,9 @@ thread.run(every=1., sync)
 """
 
 
-def render_dynamic(paths: Paths, settings: dict, key: str) -> str:
-    """묶음 프로그램 스크립트 — 라이브 목록은 들어 있지 않다 (members.json 에서 읽음). 서버 설정이 같으면 늘 같은 내용."""
+def render_dynamic(paths: Paths, settings: dict, key: str, log_key: str | None = None) -> str:
+    """묶음 프로그램 스크립트 — 라이브 목록은 들어 있지 않다 (members.json 에서 읽음). 서버 설정이 같으면 늘 같은 내용.
+    key: 이 프로그램의 파일 이름 (v2.30 매일 갈아타기: 새 묶음은 'ch-ch1.g3' 처럼 따로). log_key: 로그 파일 (갈아타도 같은 로그)."""
     aspec = settings["spec"]["audio"]
     buf = float(settings.get("audio_buffer_seconds", 2.0))
     # 음악 완충(render 와 같음): 곡 읽기를 '음악 시계'로 따로 돌리고 내보내기 사이에 버퍼
@@ -366,7 +367,7 @@ def render_dynamic(paths: Paths, settings: dict, key: str) -> str:
             f'  radio = buffer(id=m.id ^ "_buf", buffer={buf:.1f}, max={max(buf * 3, 6.0):.1f}, radio)\n') if buf > 0 else ""
     rep = {
         "@KEY@": key,
-        "@LOG@": q(paths.logs / (group_log_name(key) + ".log")),
+        "@LOG@": q(paths.logs / (group_log_name(log_key or key) + ".log")),
         "@FRAME@": f"{float(settings.get('audio_frame_seconds', 0.2)):.2f}",
         "@MEMBERS@": q(members_path(paths, key)),
         "@SILENCE@": q(SILENCE_FILE),
@@ -381,10 +382,10 @@ def render_dynamic(paths: Paths, settings: dict, key: str) -> str:
     return text
 
 
-def write_dynamic(paths: Paths, settings: dict, key: str, text: str | None = None) -> Path:
+def write_dynamic(paths: Paths, settings: dict, key: str, text: str | None = None, log_key: str | None = None) -> Path:
     p = paths.run_dir / f"{key}.group.liq"
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_suffix(".tmp")
-    tmp.write_text(text if text is not None else render_dynamic(paths, settings, key), encoding="utf-8")
+    tmp.write_text(text if text is not None else render_dynamic(paths, settings, key, log_key), encoding="utf-8")
     tmp.replace(p)
     return p
