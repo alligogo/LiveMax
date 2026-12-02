@@ -27,6 +27,7 @@ KST = timezone(timedelta(hours=9))
 KEEP_DAYS = 10
 DEFAULTS = {"time_kst": "07:00", "notify_mode": "daily", "warn_s": 5, "crit_s": 8}
 OURS_BOOT_S, OURS_RESTART_S, CLUSTER_S = 300, 90, 90
+SPIKE_X, SPIKE_MS = 2.0, 8.0  # v2.31 '왕복이 튐' = 평소의 2배 이상이면서 +8ms 이상 (길 추적 기준과 같음)
 DRAIN_GAP_S, DRAIN_MIN_N, DRAIN_MIN_LIVES = 180, 10, 5  # v2.30 서버 정리: 같은 IP 짧은 재연결이 3분 안 간격으로 10번·라이브 5개 이상
 
 
@@ -76,6 +77,31 @@ def compute(conn, settings: dict, end: float, version: str = "", names: dict | N
     for r in evs:
         r["sev"] = "ours" if (r["kind"] == "ip_move" or ours(r)) else _sev(r, warn_s, crit_s)
     net = [r for r in evs if r["kind"] in ("slow", "reconnect") and r["sev"] != "ours"]
+    # v2.31: 같은 순간 '두 지역 이상' 의 왕복이 같이 튀었나 (수집기 per_ip) — 그러면 갈라지기 전 OVH 쪽 공통 구간
+    # (11-30 17:04: A·B 가 같은 순간 65~68ms — OVH 경로 변경. 밀린 라이브는 A 쪽만이라 '지역 A 경로 혼잡' 으로 적혔다)
+    nm = [dict(r) for r in conn.execute("SELECT ts, retrans_pct, rtt_avg, per_ip FROM net_metrics WHERE ts >= ? AND ts < ? ORDER BY ts",
+                                        (start - CLUSTER_S, end + CLUSTER_S)).fetchall()]
+    ip_samples: list[tuple[float, dict]] = []
+    for x in nm:
+        try:
+            ip_samples.append((float(x["ts"]), {ip: float(a) for ip, (_n, a) in json.loads(x["per_ip"] or "{}").items()}))
+        except (ValueError, TypeError):
+            pass
+    base_rtt = {ip: float(v) for ip, v in ((ingest or {}).get("rtt") or {}).items() if v}
+    for _t, d in ip_samples:  # 모르는 IP 는 이 기간 가장 짧은 값을 평소로
+        for ip, a in d.items():
+            if ip not in (ingest or {}).get("rtt", {}):
+                base_rtt[ip] = min(base_rtt.get(ip, a), a)
+
+    def both_sites(ts: float) -> bool:
+        for t, d in ip_samples:
+            if abs(t - ts) > CLUSTER_S:
+                continue
+            hit = {site_of.get(ip, ip) for ip, a in d.items()
+                   if ip in base_rtt and a >= max(base_rtt[ip] * SPIKE_X, base_rtt[ip] + SPIKE_MS)}
+            if len(hit) >= 2:
+                return True
+        return False
     for r in evs:
         k = r["kind"]
         if k in ("no_audio", "no_video", "no_input", "stall", "ffmpeg_exit") or (k == "slow" and r.get("where_") == "server"):
@@ -92,7 +118,9 @@ def compute(conn, settings: dict, end: float, version: str = "", names: dict | N
                     per_site.setdefault(site_of.get(x["peer"], x["peer"]), set()).add(x["live_id"])
             here = site_of.get(r["peer"], f"IP {r['peer']}") if r["peer"] else "유튜브·경로"
             # v2.24: '회선' 은 두 지역 이상이 각각 3개 넘게 같이 막혔을 때만 (한쪽에 작은 밀림 하나 섞인 건 그 지역 문제)
-            if len(lives) >= 3 and sum(1 for v in per_site.values() if len(v) >= 3) >= 2:
+            if k == "slow" and both_sites(r["ts"]):
+                r["cause"] = "OVH 쪽 공통 구간 (두 지역 동시)"
+            elif len(lives) >= 3 and sum(1 for v in per_site.values() if len(v) >= 3) >= 2:
                 r["cause"] = "회선 (여러 지역 동시)"
             elif len(lives) >= 3 and k == "reconnect" and not any(x["kind"] == "slow" for x in near):
                 r["cause"] = f"유튜브 {here} 서버가 연결을 끊음"  # v2.29: 밀림 없이 다시 붙기만 — 유튜브 쪽 연결 정리 (11-18 06:23)
@@ -152,8 +180,7 @@ def compute(conn, settings: dict, end: float, version: str = "", names: dict | N
         if r is not None:
             run.append(r)
     drains.sort(key=lambda x: x["ts"])
-    nm = [dict(r) for r in conn.execute("SELECT retrans_pct, rtt_avg, per_ip FROM net_metrics WHERE ts >= ? AND ts < ?",
-                                        (start, end)).fetchall()]
+    nm = [x for x in nm if start <= float(x["ts"]) < end]
     rts = [float(x["retrans_pct"]) for x in nm if x["retrans_pct"] is not None]
     rtt = [float(x["rtt_avg"]) for x in nm if x["rtt_avg"] is not None]
     ip_rtt: dict[str, list[float]] = {}

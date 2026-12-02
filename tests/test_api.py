@@ -121,7 +121,9 @@ def test_reboot_flag_shown(client):
 
 def test_spa_served(client):
     assert "LiveMax" in client.get("/").text
-    assert client.get("/assets/app.js").status_code == 200
+    r = client.get("/assets/app.js")
+    assert r.status_code == 200 and r.headers.get("cache-control") == "no-cache"  # v2.31 업데이트 뒤 옛 화면 파일 안 쓰게
+    assert client.get("/").headers.get("cache-control") == "no-cache"
 
 
 def test_update_result_shown(client):

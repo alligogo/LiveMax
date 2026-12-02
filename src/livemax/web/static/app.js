@@ -1735,8 +1735,8 @@ function renderHealth(root, d) {
         ["유튜브 IP", !ing.ips ? "-" : ing.near == null
           ? `쓸 수 있는 ${ing.ips}곳 · 붙은 ${ing.used}곳 · 한 곳 최대 ${ing.max}개`  // 옛 기록 (v2.21 이전)
           : `가깝고 빠른 ${ing.near}곳 (모음 ${ing.ips}) · 붙은 ${ing.used}곳 · 한 곳 최대 ${ing.max}개`
-            + (ing.far_used ? ` · 먼 곳에 ${ing.far_used}개 (자정에 옮김)` : "")],
-        ...(ing.site_load && Object.keys(ing.site_load).length ? [["유튜브 지역", Object.entries(ing.site_load).map(([k, n]) => `${k} ${n}개` + (ing.site_target?.[k] != null ? ` (목표 ${ing.site_target[k]})` : "")).join(" · ")]] : []),
+            + (ing.far_used ? ` · 먼 곳에 ${ing.far_used}개 (가까운 지역이 30분 넘게 정상이면 1분에 하나씩 되돌림)` : "")],
+        ...(ing.site_load && Object.keys(ing.site_load).length ? [["유튜브 지역", Object.entries(ing.site_load).map(([k, n]) => `${k} ${n}개` + (ing.site_target?.[k] != null ? ` (목표 ${ing.site_target[k]})` : "") + ((ing.site_sick || []).includes(k) ? " — 20분 넘게 느려 잠시 빼는 중" : "")).join(" · ")]] : []),
         ...(s.auto_moves ? [["막히기 전에 옮김", `${s.auto_moves}번 (밀림이 6초 넘어 다른 지역으로)`]] : []),
         ...(s.handoff_n ? [["재시작 공백", `평균 ${s.handoff_avg}초 · 최고 ${s.handoff_max}초 (${s.handoff_n}번 — 유튜브 연결은 유지)`]] : []),
         // v2.30 오래 켜 두는 프로그램 — 1개 평균 (CPU 는 코어 1개 기준). 음악 묶음은 매일 갈아타 '가장 오래 켜진' 이 하루 안팎이어야 정상

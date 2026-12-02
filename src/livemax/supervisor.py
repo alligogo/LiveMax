@@ -1306,9 +1306,10 @@ class Supervisor:
         p = self.procs.get(lid) if lid else None
         if not p or not p.desired or p.st.get("state") != "running" or not isinstance(getattr(p, "relay", None), rtmp_relay.RelayProc):
             return
-        p.move_note = "대피 뒤 되돌리기"
+        why = getattr(self.yt_pool, "rebal_reason", "") or "목표 몫이 모자란 지역으로"
+        p.move_note = "느린 지역에서 옮김" if why.startswith("20분") else "대피 뒤 되돌리기"
         p.move_at = now
-        p.log.info("유튜브 수신 지역 되돌리기 — %s 에서 목표 몫이 모자란 지역으로 (대피했던 지역이 30분 넘게 정상)", p.st.get("peer"))
+        p.log.info("유튜브 수신 지역 옮기기 (1분에 하나) — %s 에서 %s", p.st.get("peer"), why)
 
     def loop(self) -> None:
         while not self.stop_event.wait(5):

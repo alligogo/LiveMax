@@ -329,3 +329,98 @@ def test_primary_share_moves_and_rebalance_after_evacuation(paths, tmp_path):
     peers.clear()
     peers.update({f"live{i}": "74.125.197.134" if i < 40 else ("64.233.178.134" if i % 2 else "192.178.192.134") for i in range(50)})
     assert not any(pool.should_move(ip) for ip in rt)
+
+
+def test_sick_primary_site_shifts_and_returns(paths, tmp_path):
+    """v2.31: 주 지역이 20분 넘게 계속 크게 느리면(11-30 17:04 OVH 경로 변경 — A 가 65ms 로 하루) 몫에서 잠시 빼고 1분에 하나씩 옮김.
+    30분 넘게 정상이면 다시 주 지역. 다른 지역이 없으면 빼지 않음."""
+    h = "a.rtmps.youtube.com"
+    rt = {"74.125.197.134": 2.4, "64.233.178.134": 8.8, "192.178.192.134": 8.6}
+    peers: dict = {}
+    now_rtt: dict = {}
+    probe = {"64.233.178.134": 8.9}
+    pool = ytingest.IngestPool(paths, lambda: peers, resolve=lambda h_, p: sorted(rt), doh=lambda h_: [], sleep=lambda s: None,
+                               tls_ok=lambda ip, h_, p: (True, rt[ip], True), tcp_rtt=lambda ip, p: probe.get(ip))
+    pool.rtt_now_fn = lambda: now_rtt
+    pool.refresh(h, 443, now=1000.0)
+    peers.update({f"live{i}": "74.125.197.134" for i in range(40)})
+    peers.update({f"live{i}": "192.178.192.134" for i in range(40, 50)})
+    now_rtt.update({"74.125.197.134": 65.0, "192.178.192.134": 8.9})
+    t = 5000.0
+    pool.track_sites(now=t)
+    pool.track_sites(now=t + ytingest.SICK_S - 60)
+    assert pool.sick_sids(h, 443) == set()                      # 아직 20분 안 됨
+    pool.track_sites(now=t + ytingest.SICK_S + 1)
+    assert pool.sick_sids(h, 443) == {0}
+    assert pool.weights([0, 1], {0}) == {0: 0.0, 1: 1.0}
+    assert pool.weights([0], {0}) == {0: 1.0}                   # 다른 지역이 없으면 빼지 않음
+    s = pool.summary()
+    assert s["site_sick"] and s["crowded"] is False             # 비우는 중엔 몰림 경고 안 함
+    # B 가 30분 넘게 정상이어야 옮김 (B 는 처음부터 정상)
+    pool.track_sites(now=t + ytingest.REBAL_OK_S + 1)
+    lid = pool.rebalance_pick(now=t + ytingest.REBAL_OK_S + 2)
+    assert lid is not None and peers[lid] == "74.125.197.134" and pool.rebal_reason.startswith("20분")
+    pool.load_file = tmp_path / "load.json"
+    pool.write_load(now=t + ytingest.REBAL_OK_S + 3)
+    d = json.loads(pool.load_file.read_text())["hosts"][f"{h}:443"]
+    assert d["weight"] == {"0": 0.0, "1": 1.0}
+    assert ytingest.pick_from_file(pool.load_file, h, 443, "74.125.197.134") in ("64.233.178.134", "192.178.192.134")
+    # 새로 붙는 라이브도 B 로
+    assert pool.pick("new1", h, 443) in ("64.233.178.134", "192.178.192.134")
+    # 마지막 하나까지 비움 (목표 0 이면 1개 넘게 많은 것도 옮김)
+    peers.clear()
+    peers.update({"live0": "74.125.197.134"})
+    peers.update({f"live{i}": "192.178.192.134" for i in range(1, 50)})
+    assert pool.rebalance_pick(now=t + ytingest.REBAL_OK_S + 70) == "live0"
+    # A 가 회복 — 30분 넘게 정상이면 다시 주 지역
+    peers.clear()
+    peers.update({f"live{i}": "192.178.192.134" for i in range(50)})
+    now_rtt.pop("74.125.197.134")
+    probe["74.125.197.134"] = 2.5
+    t2 = t + 4000
+    pool.track_sites(now=t2)
+    assert pool.sick_sids(h, 443) == {0}
+    pool.track_sites(now=t2 + ytingest.REBAL_OK_S + 1)
+    assert pool.sick_sids(h, 443) == set()
+    lid = pool.rebalance_pick(now=t2 + ytingest.REBAL_OK_S + 2)
+    assert lid is not None and peers[lid] == "192.178.192.134"
+
+
+def test_far_fallback_when_single_near_site(paths, tmp_path):
+    """v2.31: 가까운 지역이 하나뿐인데 막히면 → 지금 정상인 먼 IP 로 임시 대피. 가까운 지역이 30분 넘게 정상이면 먼저 되돌림."""
+    h = "a.rtmps.youtube.com"
+    rt = {"142.250.117.134": 9.0, "142.250.129.134": 9.1, "74.125.197.134": 62.0, "142.251.211.172": 63.0}
+    peers: dict = {}
+    now_rtt: dict = {}
+    probe = {"74.125.197.134": 62.5, "142.251.211.172": 63.2}
+    pool = ytingest.IngestPool(paths, lambda: peers, resolve=lambda h_, p: sorted(rt), doh=lambda h_: [], sleep=lambda s: None,
+                               tls_ok=lambda ip, h_, p: (True, rt[ip], True), tcp_rtt=lambda ip, p: probe.get(ip))
+    pool.rtt_now_fn = lambda: now_rtt
+    pool.load_file = tmp_path / "load.json"
+    pool.refresh(h, 443, now=1000.0)
+    assert set(pool.near(h, 443)) == {"142.250.117.134", "142.250.129.134"}
+    assert pool.far(h, 443) == ["74.125.197.134", "142.251.211.172"]
+    peers.update({f"live{i}": ("142.250.117.134" if i % 2 else "142.250.129.134") for i in range(50)})
+    now_rtt.update({"142.250.117.134": 40.0, "142.250.129.134": 41.0})   # 가까운 지역 전체가 막힘
+    pool.track_sites(now=5000.0)                                          # 가장 빠른 먼 IP 를 재 둠
+    pool.write_load(now=5001.0)
+    d = json.loads(pool.load_file.read_text())["hosts"][f"{h}:443"]
+    assert d["far"] == ["74.125.197.134", "142.251.211.172"] and d["rtt_now"]["74.125.197.134"] == 62.5
+    f = pool.load_file
+    assert ytingest.pick_from_file(f, h, 443, "142.250.117.134", avoid_site=True, healthy_only=True) is None
+    assert ytingest.pick_from_file(f, h, 443, "142.250.117.134", healthy_only=True, far=True) == "74.125.197.134"
+    # 먼 IP 도 느리면 옮기지 않음 (우리 회선 쪽)
+    probe["74.125.197.134"] = 140.0
+    pool.track_sites(now=5000.0 + ytingest.PROBE_S + 1)
+    pool.write_load(now=5000.0 + ytingest.PROBE_S + 2)
+    assert ytingest.pick_from_file(f, h, 443, "142.250.117.134", healthy_only=True, far=True) is None
+    # 대피한 라이브 → 가까운 지역이 30분 넘게 정상이면 먼저 되돌림
+    peers["live7"] = "74.125.197.134"
+    now_rtt.update({"142.250.117.134": 9.2, "142.250.129.134": 9.3})
+    t = 9000.0
+    pool.track_sites(now=t)
+    assert pool.rebalance_pick(now=t + 60) is None
+    pool.track_sites(now=t + ytingest.REBAL_OK_S)
+    assert pool.rebalance_pick(now=t + ytingest.REBAL_OK_S + 1) == "live7"
+    assert pool.rebal_reason.startswith("먼 지역")
+    assert pool.summary()["far_used"] == 1

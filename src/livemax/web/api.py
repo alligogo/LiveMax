@@ -90,6 +90,9 @@ def create_app(core) -> FastAPI:  # core = daemon.App
         if not path.startswith("/api/"):
             resp = await call_next(request)
             resp.headers["X-Frame-Options"] = "DENY"
+            if path.startswith("/assets/"):
+                # v2.31: 업데이트 뒤에도 크롬이 옛 app.js·app.css 를 쓰던 문제 — 매번 바뀌었는지만 확인 (안 바뀌면 304, 다시 안 받음)
+                resp.headers["Cache-Control"] = "no-cache"
             return resp
         t0 = time.monotonic()
         try:
