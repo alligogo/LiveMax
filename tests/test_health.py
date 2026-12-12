@@ -215,6 +215,7 @@ def test_v231_two_sites_spike_together_is_ovh_common_path(paths, settings):
         t = end - 5 * 3600
         for i in range(5):
             _ins(c, t + i, f"live{i}", "slow", sec=12, max_delay=6, peer="74.125.197.134", where="network")
+        _ins(c, t + 6, "live45", "slow", sec=9, max_delay=5.2, peer="142.251.211.172", where="network")  # v2.32: B 도 1개 밀림 (11-30 실제)
         c.execute("INSERT INTO net_metrics(ts, retrans_pct, rtt_avg, rtt_max, per_ip) VALUES (?,?,?,?,?)",
                   (t + 20, 0.1, 40, 68, _json.dumps({"74.125.197.134": [40, 65.0], "142.251.211.172": [10, 67.5]})))
         t2 = end - 2 * 3600  # 한 지역만 튐
@@ -223,4 +224,29 @@ def test_v231_two_sites_spike_together_is_ovh_common_path(paths, settings):
         c.execute("INSERT INTO net_metrics(ts, retrans_pct, rtt_avg, rtt_max, per_ip) VALUES (?,?,?,?,?)",
                   (t2 + 15, 0.1, 20, 65, _json.dumps({"74.125.197.134": [40, 65.0], "142.250.117.134": [10, 9.1]})))
         rep = health.compute(c, settings, end, ingest={"site_of": site_of, "rtt": rtt})
-    assert rep["causes"] == {"OVH 쪽 공통 구간 (두 지역 동시)": 5, "유튜브 지역 A (2ms대) 경로 혼잡": 3}
+    assert rep["causes"] == {"OVH 쪽 공통 구간 (두 지역 동시)": 6, "유튜브 지역 A (2ms대) 경로 혼잡": 3}
+
+
+def test_v232_two_sites_needs_slow_on_both_and_drain_by_site(paths, settings):
+    """v2.32: 12-11 18:14 — A 만 막혀 18개 밀림, B 로 대피한 연결이 그 IP 왕복을 잠깐 부풀림 → B 에서 밀린 라이브가 없으면 '두 지역 동시' 아님.
+    서버 정리는 지역 단위로: 12-09 03:33 — 같은 지역 IP 4곳에 나뉜 11번도 '서버 정리 1번'."""
+    import json as _json
+    end = time.time()
+    b_ips = ["142.250.139.134", "192.178.192.134", "142.250.190.236", "142.250.188.12"]
+    site_of = {"74.125.197.134": "지역 A (2ms대)", **{ip: "지역 B (8ms대)" for ip in b_ips}}
+    rtt = {"74.125.197.134": 2.1, **{ip: 8.5 for ip in b_ips}}
+    with db.session(paths.db) as c:
+        _metrics(c, end - 86400, end)
+        t = end - 5 * 3600
+        for i in range(6):
+            _ins(c, t + i, f"live{i}", "slow", sec=8, max_delay=6, peer="74.125.197.134", where="network")
+        c.execute("INSERT INTO net_metrics(ts, retrans_pct, rtt_avg, rtt_max, per_ip) VALUES (?,?,?,?,?)",
+                  (t + 20, 3.1, 40, 94, _json.dumps({"74.125.197.134": [40, 94.4], "142.250.139.134": [8, 21.0]})))
+        t2 = end - 3 * 3600
+        for i in range(11):  # 같은 지역 IP 4곳에 나뉜 짧은 재연결 11번 (라이브 11개)
+            _ins(c, t2 + i * 3, f"live{10 + i}", "reconnect", sec=0.3, peer=b_ips[i % 4])
+        rep = health.compute(c, settings, end, ingest={"site_of": site_of, "rtt": rtt})
+    assert rep["causes"] == {"유튜브 지역 A (2ms대) 경로 혼잡": 6}
+    d = rep["server"]["drains"]
+    assert len(d) == 1 and d[0]["lives"] == 11 and d[0]["ips"] == 4 and d[0]["site"] == "지역 B (8ms대)"
+    assert "서버 정리 1번" in rep["summary"] and "짧은 재연결" not in rep["summary"]

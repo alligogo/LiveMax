@@ -525,7 +525,7 @@ def create_app(core) -> FastAPI:  # core = daemon.App
         return int(settings.get("max_lives") or 50)
 
     # ------------------------------------------------------------------ 텔레그램 명령 (읽기 전용)
-    _NOT_DROP = ("일일 재시작", "설정 적용", "사용자 재시작", "유튜브 짧은 재연결")
+    _NOT_DROP = ("일일 재시작", "설정 적용", "사용자 재시작", "유튜브 짧은 재연결")  # 예전 기록(drop 표시 없음)용
 
     def _tg_answer(text: str) -> str | None:
         """텔레그램 대화방 명령 → 답장. /상태 /오늘 /라이브 N /도움말 (영어 /status /today /live N 도 됨)."""
@@ -541,7 +541,8 @@ def create_app(core) -> FastAPI:  # core = daemon.App
 
         def drops(lv):
             st = max(float(lv.get("session_started_at") or 0), ds)
-            return [r for r in lv.get("restarts", []) if r["ts"] >= st and not str(r["reason"]).startswith(_NOT_DROP)]
+            return [r for r in lv.get("restarts", []) if r["ts"] >= st
+                    and r.get("drop", not str(r["reason"]).startswith(_NOT_DROP))]  # v2.32 서버가 정한 표시를 따름
 
         if cmd in ("상태", "status"):
             act = [lv for lv in lives if lv.get("desired")]

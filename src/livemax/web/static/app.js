@@ -469,8 +469,11 @@ const QUIET = /^유튜브 짧은 재연결/;
 // 카드·관제의 횟수는 모두 '하루' 기준 — 일일 재시작 시각(기본 한국 자정)에 0 으로 (자세한 기록은 로그에 남음)
 const dayStart = () => lastOverview?.day_start || 0;
 const sessionR = (lv) => (lv.session_started_at ? (lv.restarts || []).filter((r) => r.ts >= Math.max(lv.session_started_at, dayStart())) : []);
-const drops = (lv) => sessionR(lv).filter((r) => !PLANNED.test(r.reason || "") && !QUIET.test(r.reason || ""));
-const quietDrops = (lv) => sessionR(lv).filter((r) => QUIET.test(r.reason || ""));
+// v2.32: 끊김으로 셀지는 서버가 기록마다 정해 준다 (drop · quiet) — 아래 글자 비교는 표시가 없는 예전 서버용
+const isDrop = (r) => (typeof r.drop === "boolean" ? r.drop : !PLANNED.test(r.reason || "") && !QUIET.test(r.reason || ""));
+const isQuiet = (r) => (typeof r.quiet === "boolean" ? r.quiet : QUIET.test(r.reason || ""));
+const drops = (lv) => sessionR(lv).filter(isDrop);
+const quietDrops = (lv) => sessionR(lv).filter(isQuiet);
 
 // 라이브 화면 맨 위 미니 관제: 가동률(송출하려는 라이브 중 정상 비율)과 상태 수. 맑음(파랑)/주의(보라)/심각(빨강)
 // 미니 관제·시스템 칸이 같은 기준으로 센다.
@@ -1001,8 +1004,8 @@ async function showMedia(kind) {
         catch (er) { toast(er.message, true); } } },
         newName, h("button", { class: "btn primary sm" }, "만들기")),
       h("p", { class: "hint" }, kind === "video"
-        ? "규격: H.264 High, 1080p 30fps 5000k 기본 (720p~4K, 24~60fps 도 가능 — 올린 파일 그대로 송출), 키프레임 2초, B프레임·오디오 없음. PC의 변환기(LiveMax-Convert)로 만들면 됩니다."
-        : "규격: AAC-LC 128k~192k 44.1kHz 스테레오 (-14 LUFS). PC의 변환기(LiveMax-Convert)로 만들면 됩니다.")));
+        ? "규격: H.264 High, 1080p 30fps 6000k 권장·최소 5000k (720p~4K, 24~60fps 도 가능 — 올린 파일 그대로 송출), 키프레임 2초, B프레임·오디오 없음. PC의 변환기(LiveMax-Convert)로 만들면 됩니다."
+        : "규격: AAC-LC 128k~192k 44.1kHz 스테레오 (-15 LUFS). PC의 변환기(LiveMax-Convert)로 만들면 됩니다.")));
   const right = h("div", {});
   mount(shell(kind, h("div", { class: "media-layout" }, left, right)));
   let data;

@@ -93,15 +93,17 @@ def compute(conn, settings: dict, end: float, version: str = "", names: dict | N
             if ip not in (ingest or {}).get("rtt", {}):
                 base_rtt[ip] = min(base_rtt.get(ip, a), a)
 
-    def both_sites(ts: float) -> bool:
+    def both_sites(ts: float) -> set:
+        """같은 수집 순간에 왕복이 튄 지역들 (두 곳 이상인 순간이 있으면 그 지역들, 없으면 빈 집합)."""
+        out: set = set()
         for t, d in ip_samples:
             if abs(t - ts) > CLUSTER_S:
                 continue
             hit = {site_of.get(ip, ip) for ip, a in d.items()
                    if ip in base_rtt and a >= max(base_rtt[ip] * SPIKE_X, base_rtt[ip] + SPIKE_MS)}
             if len(hit) >= 2:
-                return True
-        return False
+                out |= hit
+        return out
     for r in evs:
         k = r["kind"]
         if k in ("no_audio", "no_video", "no_input", "stall", "ffmpeg_exit") or (k == "slow" and r.get("where_") == "server"):
@@ -118,7 +120,10 @@ def compute(conn, settings: dict, end: float, version: str = "", names: dict | N
                     per_site.setdefault(site_of.get(x["peer"], x["peer"]), set()).add(x["live_id"])
             here = site_of.get(r["peer"], f"IP {r['peer']}") if r["peer"] else "유튜브·경로"
             # v2.24: '회선' 은 두 지역 이상이 각각 3개 넘게 같이 막혔을 때만 (한쪽에 작은 밀림 하나 섞인 건 그 지역 문제)
-            if k == "slow" and both_sites(r["ts"]):
+            # v2.32: 두 번째 지역에서도 라이브가 실제로 밀렸을 때만 — 12-11 18:14 는 A 만 막혔는데, A 에서 밀린 영상을 들고 B 로 대피한
+            # 연결이 처음 몇 초 몰아 보내며 그 IP 왕복을 부풀려 'B 도 튐' 으로 셌다 (11-30 은 B 도 1개 밀림 → 그대로)
+            slow_sites = {site_of.get(x["peer"], x["peer"]) for x in near if x["kind"] == "slow" and x["peer"]}
+            if k == "slow" and len(both_sites(r["ts"]) & slow_sites) >= 2:
                 r["cause"] = "OVH 쪽 공통 구간 (두 지역 동시)"
             elif len(lives) >= 3 and sum(1 for v in per_site.values() if len(v) >= 3) >= 2:
                 r["cause"] = "회선 (여러 지역 동시)"
@@ -167,14 +172,18 @@ def compute(conn, settings: dict, end: float, version: str = "", names: dict | N
     # v2.30 유튜브 '서버 정리': 한 수신 IP 에서 짧은 재연결이 몰려 일어남 (11-18 06:23 · 11-19 15:50 — 몇 초~몇십 초 간격으로
     # 라이브를 하나씩 끊었다 받음, 모두 0.5초 미만). 숫자 대신 사건 하나로 보여 준다 (짧은 재연결 104번 → 서버 정리 1번)
     drains: list[dict] = []
-    quick = sorted((r for r in evs if r["kind"] == "reconnect" and r["sev"] == "minor" and r["peer"]), key=lambda r: (r["peer"], r["ts"]))
+    # v2.32: IP 가 아니라 '지역' 단위로 묶는다 — 라이브가 한 지역의 IP 8곳에 6~7개씩 흩어지면 지역 전체 정리(12-09 02:10 10번 ·
+    # 03:33 11번)가 IP 하나에 10번이 안 차 '짧은 재연결 70번' 으로만 보였다. 지역을 모르면 예전처럼 IP 단위.
+    grp = lambda r: site_of.get(r["peer"], r["peer"])  # noqa: E731
+    quick = sorted((r for r in evs if r["kind"] == "reconnect" and r["sev"] == "minor" and r["peer"]), key=lambda r: (grp(r), r["ts"]))
     run: list = []
     for r in quick + [None]:
-        if run and (r is None or r["peer"] != run[-1]["peer"] or r["ts"] - run[-1]["ts"] > DRAIN_GAP_S):
+        if run and (r is None or grp(r) != grp(run[-1]) or r["ts"] - run[-1]["ts"] > DRAIN_GAP_S):
             lives_ = {x["live_id"] for x in run}
             if len(run) >= DRAIN_MIN_N and len(lives_) >= DRAIN_MIN_LIVES:
                 p0 = run[0]["peer"]
                 drains.append({"ts": run[0]["ts"], "peer": p0, "site": site_of.get(p0, f"IP {p0}"), "n": len(run), "lives": len(lives_),
+                               "ips": len({x["peer"] for x in run}),
                                "max_s": round(max(float(x["sec"] or 0) for x in run), 2), "dur_s": round(run[-1]["ts"] - run[0]["ts"])})
             run = []
         if r is not None:

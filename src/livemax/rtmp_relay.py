@@ -941,6 +941,9 @@ class Relay:
 
         new = pick_from_file(c["load_file"], c["host"], int(c["port"]), c["connect_addr"], avoid_site=True, healthy_only=True)
         where = "다른 지역"
+        if not new:  # v2.32 그 지역은 멀쩡하고 이 연결만 막힘 → 같은 지역의 다른 정상 IP (12-06·07: 먼 IP 로 갔다가 50초 만에 되돌아옴 — 공백 두 번)
+            new = pick_from_file(c["load_file"], c["host"], int(c["port"]), c["connect_addr"], healthy_only=True, same_site=True)
+            where = "같은 지역의 다른 IP"
         if not new:  # v2.31 가까운 다른 지역이 없거나 다 느림 → 지금 정상인 먼 IP 로 임시 대피 (회복되면 관리 프로그램이 1분에 하나씩 되돌림)
             new = pick_from_file(c["load_file"], c["host"], int(c["port"]), c["connect_addr"], healthy_only=True, far=True)
             where = "먼 지역(임시 대피)"
@@ -948,7 +951,8 @@ class Relay:
             return
         self.last_auto_move = now
         self.auto_target = new
-        log.warning("유튜브 전송 밀림 %.1f초 — 막히기 전에 %s으로 옮김: %s → %s", delay, where, c["connect_addr"], new)
+        log.warning("유튜브 전송 밀림 %.1f초 — 막히기 전에 %s%s 옮김: %s → %s", delay, where,
+                    "로" if where.endswith("IP") else "으로", c["connect_addr"], new)
         pub.abort()  # 보내기 고리가 '쓰기 실패' 로 빠져나와 아래 다시 접속 길로
 
     def _other_site(self) -> str | None:
@@ -959,6 +963,7 @@ class Relay:
         from .ytingest import pick_from_file
 
         return (pick_from_file(c["load_file"], c["host"], int(c["port"]), c["connect_addr"], avoid_site=True, healthy_only=True)
+                or pick_from_file(c["load_file"], c["host"], int(c["port"]), c["connect_addr"], healthy_only=True, same_site=True)
                 or pick_from_file(c["load_file"], c["host"], int(c["port"]), c["connect_addr"], avoid_site=True)
                 or pick_from_file(c["load_file"], c["host"], int(c["port"]), c["connect_addr"], healthy_only=True, far=True))
 

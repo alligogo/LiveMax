@@ -669,6 +669,32 @@ def test_auto_move_far_fallback_when_single_near_site(tmp_path: Path):
     assert r._other_site() == "3.3.3.3"                             # 쓰기 막힘 건너뛰기도 같은 대피처
 
 
+def test_v232_auto_move_same_site_before_far(tmp_path: Path, caplog):
+    """v2.32: 12-06/07 — 지역은 멀쩡한데 연결 하나만 밀림(live22·28) → 먼 IP 가 아니라 같은 지역의 다른 정상 IP 로."""
+    load = tmp_path / "load.json"
+    load.write_text(json.dumps({"hosts": {"a:443": {
+        "ips": ["1.1.1.1", "1.1.1.2"], "far": ["3.3.3.3"], "load": {"1.1.1.1": 25, "1.1.1.2": 25, "3.3.3.3": 0},
+        "site": {"1.1.1.1": 0, "1.1.1.2": 0, "3.3.3.3": 1}, "weight": {"0": 1.0},
+        "rtt_base": {"1.1.1.1": 9.0, "1.1.1.2": 9.0, "3.3.3.3": 62.0},
+        "rtt_now": {"1.1.1.1": 9.4, "1.1.1.2": 9.2, "3.3.3.3": 62.4}}}}))
+
+    class Pub:
+        def __init__(self):
+            self.closed, self.aborted = asyncio.Event(), False
+
+        def abort(self):
+            self.aborted = True
+            self.closed.set()
+
+    r = rr.Relay({"listen_port": 0, "host": "a", "port": 443, "app": "live2", "key": "k", "tcurl": "", "tls": True,
+                  "connect_addr": "1.1.1.1", "load_file": str(load)})
+    r.busy, r.pub = True, Pub()
+    with caplog.at_level("WARNING"):
+        r._maybe_auto_move(7.0, 1000.0)
+    assert r.auto_target == "1.1.1.2" and r.pub.aborted
+    assert "막히기 전에 같은 지역의 다른 IP로 옮김: 1.1.1.1 → 1.1.1.2" in caplog.text
+    assert r._other_site() == "1.1.1.2"
+
 def test_relay_reports_missing_video(monkeypatch):
     """v2.25: 재생목록이 끝나면 ffmpeg 는 죽지 않고 소리만 보낸다 — 소리만 오고 영상이 8초 없으면 'no_video' 한 번."""
     events = []

@@ -424,3 +424,42 @@ def test_far_fallback_when_single_near_site(paths, tmp_path):
     assert pool.rebalance_pick(now=t + ytingest.REBAL_OK_S + 1) == "live7"
     assert pool.rebal_reason.startswith("먼 지역")
     assert pool.summary()["far_used"] == 1
+
+
+def test_v232_far_return_waits_10_minutes(paths, tmp_path):
+    """v2.32: 12-06/07 — 먼 IP 로 대피한 라이브가 36·50초 만에 되돌아와 '끊김 1' 처럼 보였다.
+    가까운 지역이 오래 정상이어도, 먼 IP 에 간 지 10분(AWAY_MIN_S)이 지나야 되돌림."""
+    h = "a.rtmps.youtube.com"
+    rt = {"142.250.117.134": 9.0, "142.250.129.134": 9.1, "74.125.197.134": 62.0}
+    peers: dict = {f"live{i}": ("142.250.117.134" if i % 2 else "142.250.129.134") for i in range(50)}
+    now_rtt = {"142.250.117.134": 9.2, "142.250.129.134": 9.3}
+    pool = ytingest.IngestPool(paths, lambda: peers, resolve=lambda h_, p: sorted(rt), doh=lambda h_: [], sleep=lambda s: None,
+                               tls_ok=lambda ip, h_, p: (True, rt[ip], True), tcp_rtt=lambda ip, p: 62.5)
+    pool.rtt_now_fn = lambda: now_rtt
+    pool.load_file = tmp_path / "load.json"
+    pool.refresh(h, 443, now=1000.0)
+    pool.track_sites(now=2000.0)
+    t = 2000.0 + ytingest.REBAL_OK_S + 10                 # 가까운 지역은 30분 넘게 정상
+    pool.track_sites(now=t)
+    assert pool.rebalance_pick(now=t) is None
+    peers["live9"] = "74.125.197.134"                       # 혼자 밀려 먼 IP 로 대피
+    assert pool.rebalance_pick(now=t + 60) is None          # 처음 본 시각부터 셈
+    assert pool.rebalance_pick(now=t + 60 + ytingest.AWAY_MIN_S - 1) is None
+    assert pool.rebalance_pick(now=t + 60 + ytingest.AWAY_MIN_S) == "live9"
+    peers["live9"] = "142.250.117.134"                      # 되돌아옴 → 기억 지움
+    pool.rebalance_pick(now=t + 60 + ytingest.AWAY_MIN_S + 60)
+    assert "live9" not in pool._away_since
+
+
+def test_v232_same_site_pick(tmp_path):
+    """v2.32: 지역은 멀쩡한데 연결 하나만 밀리면 → 같은 지역의 다른 IP (지금 왕복을 잰 값이 정상인 곳만)."""
+    f = tmp_path / "load.json"
+    f.write_text(json.dumps({"hosts": {"a:443": {
+        "ips": ["1.1.1.1", "1.1.1.2", "1.1.1.3", "2.2.2.2"], "load": {"1.1.1.1": 9, "1.1.1.2": 8, "1.1.1.3": 3, "2.2.2.2": 5},
+        "site": {"1.1.1.1": 0, "1.1.1.2": 0, "1.1.1.3": 0, "2.2.2.2": 1},
+        "rtt_base": {"1.1.1.1": 9.0, "1.1.1.2": 9.0, "1.1.1.3": 9.0, "2.2.2.2": 2.0},
+        "rtt_now": {"1.1.1.1": 30.0, "1.1.1.2": 9.2, "1.1.1.3": 40.0, "2.2.2.2": 2.1}}}}))
+    # 1.1.1.3 은 덜 붐벼도 지금 느림 → 1.1.1.2. 다른 지역(2.2.2.2)은 고르지 않음
+    assert ytingest.pick_from_file(f, "a", 443, "1.1.1.1", same_site=True) == "1.1.1.2"
+    assert ytingest.pick_from_file(f, "a", 443, "2.2.2.2", same_site=True) is None   # 그 지역에 다른 IP 없음
+    assert ytingest.pick_from_file(f, "a", 443, "9.9.9.9", same_site=True) is None   # 모르는 IP

@@ -42,6 +42,8 @@ RTT_HIST_S = 24 * 3600   # v2.28 '평소 왕복' = 이 기간에 잰 값 중 가
 REBAL_OK_S = 1800        # v2.28 대피했던 지역이 이만큼 계속 정상이면 1분에 하나씩 되돌림
 SICK_S = 1200            # v2.31 한 지역이 이만큼 계속 크게 느리면 잠시 주 지역에서 뺀다 (11-30 17:04 OVH 가 A 로 가는 길을 미국 쪽으로 —
                          #   65ms 로 하루 넘게, 그동안 △ 9건. 평소 왕복은 24시간 최솟값이라 하루가 지나서야 빠져나왔다)
+AWAY_MIN_S = 600         # v2.32 먼 IP 로 대피한 라이브는 최소 이만큼 뒤에 되돌림 (중계기 자동 대피 쉬는 시간 10분 — 그 안에 돌아오면
+                         #   다시 막혀도 못 피함. 12-06·07 은 36·50초 만에 돌아옴)
 FAR_KEEP = 6             # v2.31 중계기 파일에 넣는 먼 IP 수 (가까운 지역이 하나뿐일 때 막히면 임시 대피처)
 PROBE_S = 30             # v2.28 라이브가 하나도 없는 지역은 이 간격으로 접속 시간을 재서 상태를 안다
 MIN_IPS = 4              # 모음이 이보다 적으면 켜기 전에 넉넉히 모은다 (v2.20 — 업데이트 순간 DNS 가 1개만 줘서 50개가 한 IP 로 간 일)
@@ -162,6 +164,7 @@ class IngestPool:
         self._bad_since: dict[tuple[str, str], float] = {}  # v2.31 (host:port, 지역 대표 IP) → 계속 느려진 시각
         self._sick: set[tuple[str, str]] = set()              # v2.31 잠시 주 지역에서 뺀 지역
         self.rebal_reason = ""
+        self._away_since: dict[str, float] = {}  # v2.32 라이브 → 먼 IP 에 있는 걸 처음 본 시각
         self._load()
 
     # ---------------------------------------------------------------- 확인 결과 적용 (v2.28)
@@ -660,10 +663,17 @@ class IngestPool:
             okd = {s: now - self._ok_since.get((key, reps.get(s, "")), now) for s in sload}
             near = set(self.near(host, int(port or 0)))
             # v2.31: 막혀서 먼 IP 로 임시 대피한 라이브 — 가까운 지역이 30분 넘게 정상이면 먼저 되돌린다
+            # v2.32: 단, 먼 IP 에 간 지 10분(AWAY_MIN_S)이 지난 라이브만 (언제 갔는지는 1분마다 보며 기억)
+            with self.lock:
+                pool = set(self.hosts.get(key, {}))
+            away_now = {lid for lid, ip in peers.items() if ip and ip in pool and ip not in near}
+            for lid in list(self._away_since):
+                if lid not in away_now and (lid not in peers or peers.get(lid) in pool):
+                    self._away_since.pop(lid, None)
+            for lid in away_now:
+                self._away_since.setdefault(lid, now)
             if any(okd[s] >= REBAL_OK_S and tgt.get(s, 0) > 0 for s in sload):
-                with self.lock:
-                    pool = set(self.hosts.get(key, {}))
-                away = sorted(lid for lid, ip in peers.items() if ip and ip in pool and ip not in near)
+                away = sorted(lid for lid in away_now if now - self._away_since[lid] >= AWAY_MIN_S)
                 if away:
                     self.rebal_reason = "먼 지역으로 임시 대피했던 라이브를 가까운 지역으로 (가까운 지역이 30분 넘게 정상)"
                     return away[0]
@@ -706,7 +716,8 @@ def _healthy_ip(e: dict, ip: str) -> bool:
 
 
 def pick_from_file(load_file: str | Path, host: str, port: int, current: str | None,
-                   avoid_site: bool = False, healthy_only: bool = False, far: bool = False) -> str | None:
+                   avoid_site: bool = False, healthy_only: bool = False, far: bool = False,
+                   same_site: bool = False) -> str | None:
     """중계기(별도 프로세스) 쪽: 다시 접속·옮길 때 분포 파일에서 고른다 (지금 IP 제외).
     avoid_site: 지금 IP 와 다른 지역만 (v2.23 — 막힌 지역을 건너뜀). healthy_only: 지금 왕복이 정상인 지역만 (다 느리면 None).
     덜 붐비는 지역 → 그 안에서 가장 적게 붙은 IP → 더 빠른 IP."""
@@ -723,6 +734,11 @@ def pick_from_file(load_file: str | Path, host: str, port: int, current: str | N
         cand = [ip for ip in (e.get("far") or []) if ip != current]
         if healthy_only:
             cand = [ip for ip in cand if (e.get("rtt_now") or {}).get(ip) is not None and _healthy_ip(e, ip)]
+        base = dict(e.get("rtt_base") or {})
+        return min(cand, key=lambda ip: (int(load.get(ip, 0)), base.get(ip, 1e9), ip_key(ip))) if cand else None
+    if same_site:  # v2.32 혼자 밀릴 때: 같은 지역의 다른 IP 중 지금 왕복을 잰 값이 정상인 곳 (그 지역 자체는 멀쩡 = 연결 하나 문제)
+        cand = [ip for ip in ips if ip != current and current in site and site.get(ip) == site[current]
+                and (e.get("rtt_now") or {}).get(ip) is not None and _healthy_ip(e, ip)]
         base = dict(e.get("rtt_base") or {})
         return min(cand, key=lambda ip: (int(load.get(ip, 0)), base.get(ip, 1e9), ip_key(ip))) if cand else None
     cand = [ip for ip in ips if ip != current]

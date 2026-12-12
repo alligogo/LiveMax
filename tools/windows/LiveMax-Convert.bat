@@ -13,8 +13,8 @@ exit /b
 #  LiveMax 미디어 변환기 (PC 전용)
 #
 #  사용법: 영상·음악 파일(또는 폴더)을 이 파일 아이콘 위로 끌어다 놓는다.
-#    - 영상 → 라이브 송출 규격 MP4 (H.264 High 1080p 30fps 5000k CBR, 키프레임 2초, B프레임 없음, 무음)
-#    - 음악 → 라이브 음원 규격 M4A (AAC-LC 128k 44.1kHz 스테레오, -14 LUFS 2-pass 정규화)
+#    - 영상 → 라이브 송출 규격 MP4 (H.264 High 1080p 30fps 6000k CBR, 레벨 4.0·참조 3장, 키프레임 2초, B프레임 없음, 무음)
+#    - 음악 → 라이브 음원 규격 M4A (AAC-LC 128k 44.1kHz 스테레오, -15 LUFS 2-pass 정규화)
 #    - 결과는 원본과 같은 폴더 안의 "LiveMax_변환" 폴더에, 원본과 같은 파일명으로 생긴다.
 #    - 파일이 많으면(100개 초과) 폴더째 끌어다 놓는다. (윈도우가 한 번에 넘길 수 있는 경로 길이 제한)
 #
@@ -23,11 +23,11 @@ exit /b
 # ============================================================================
 
 # ---------------------------------------------------------------- 설정 (필요하면 여기만 고친다)
-$VideoBitrate  = "5000k"     # 서버 최소 기준 5000k (유튜브 1080p 권장 범위)
-$VideoPreset   = "medium"    # 느릴수록 화질↑: veryfast / faster / medium / slow
+$VideoBitrate  = "6000k"     # 서버 최소 기준 5000k · 유튜브 1080p30 최소 5M / 권장 14M. 5000k 클립과 한 라이브에 섞여도 됨 (2026-12 시험)
+$VideoPreset   = "medium"    # 느릴수록 화질↑: veryfast / faster / medium / slow (아래 ref=3·레벨 4.0 고정 덕에 바꿔도 기존 클립과 섞임 OK)
 $SplitSeconds  = 0           # 0 = 통째로 변환(파일명 그대로). 60 = 1분 클립으로 잘라 이름_001.mp4 ...
 $AudioBitrate  = "128k"
-$TargetLufs    = -14
+$TargetLufs    = -15         # 평온한 음악이라 -14 보다 조금 작게 (사용자 결정)
 $TruePeak      = -1
 $OutDirName    = "LiveMax_변환"
 $WarnFileCount = 100         # 파일을 이보다 많이 끌어다 놓으면 폴더째 넣으라고 경고
@@ -109,13 +109,17 @@ function Test-UpToDate($src, $dst) {
 function Convert-Video($src, $outDir) {
     $base = [IO.Path]::GetFileNameWithoutExtension($src)
     # 16:9 가 아니면 비율을 유지한 채 검은 여백을 붙인다. 프레임은 30fps 고정, 8bit 4:2:0.
+    # 이 필터를 바꾸면(예: 디인터레이스 추가) 화질 비교(VMAF)의 기준 영상 필터도 똑같이 바꿀 것.
     $vf = "scale=1920:1080:force_original_aspect_ratio=decrease:flags=lanczos,pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps=30,format=yuv420p"
     $enc = @(
         "-map", "0:v:0", "-an", "-sn", "-dn", "-map_metadata", "-1",
         "-vf", $vf,
         "-c:v", "libx264", "-profile:v", "high", "-preset", $VideoPreset,
         "-b:v", $VideoBitrate, "-minrate", $VideoBitrate, "-maxrate", $VideoBitrate, "-bufsize", $VideoBitrate,
-        "-x264-params", "nal-hrd=cbr:force-cfr=1",
+        # 안전핀: 참조 3장·레벨 4.0 고정 → 프리셋·비트레이트를 바꿔도 영상 머리 정보(SPS/PPS)가 기존 클립과 같아 한 라이브에 섞어도 됨.
+        # (slow 는 그냥 두면 참조 5장 → 레벨 5.0 으로 바뀌어, 이어 붙일 때 유튜브엔 첫 클립 머리 정보만 감 — 2026-12 시험)
+        "-x264-params", "nal-hrd=cbr:force-cfr=1:ref=3",
+        "-level:v", "4.0",   # 1080p30·약 25Mbps까지만 유효. 60fps 쓰려면 4.2로 바꾸고 그 라이브 클립 전부 다시 뽑기
         "-g", "60", "-keyint_min", "60", "-sc_threshold", "0", "-bf", "0"
     )
     if ($SplitSeconds -gt 0) {

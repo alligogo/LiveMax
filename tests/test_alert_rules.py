@@ -285,3 +285,12 @@ def test_proc_sample_records_music_and_relay(paths, settings):
     finally:
         music.kill()
         relay.kill()
+
+
+def test_v232_is_drop_one_rule_everywhere():
+    """v2.32: 12-06/07 — 미니 관제만 '끊김 1' (먼 IP 에서 되돌아온 계획된 옮김을 셈). 이제 끊김 판정은 한 곳(is_drop)에서."""
+    assert supervisor.is_drop("송출 끊김 — 다시 연결")
+    assert not supervisor.is_drop("대피 뒤 되돌리기 — 지역 B → 지역 A")
+    assert not supervisor.is_drop("느린 지역에서 옮김")
+    assert not supervisor.is_drop("유튜브 짧은 재연결 0.3초")
+    assert all(not supervisor.is_drop(p) for p in supervisor.PLANNED)

@@ -62,7 +62,14 @@ class _LiveName(logging.Filter):
 PLANNED = ("일일 재시작", "설정 적용", "사용자 재시작")  # 일부러 한 재시작 (끊김·경고로 세지 않음)
 # 유튜브가 끊고 중계기가 5초 안에 다시 붙은 것 — 시청자 영향 없음. 카드에 회색으로만, 끊김·경고·재시작 한도엔 안 셈 (DESIGN 11-D 11)
 QUIET_RECONNECT = "유튜브 짧은 재연결"
-NOT_COUNTED = PLANNED + (QUIET_RECONNECT,)
+# v2.32: 관리 프로그램이 일부러 한 '계획된 옮김'(0.3초 안팎) — v2.28·v2.31 에 생겼지만 어디에도 안 넣어 화면 '끊김 1'·재시작 한도에 셌다
+MOVE_NOTES = ("대피 뒤 되돌리기", "느린 지역에서 옮김")
+NOT_COUNTED = PLANNED + MOVE_NOTES + (QUIET_RECONNECT,)
+
+
+def is_drop(reason: str) -> bool:
+    """v2.32: 끊김으로 셀 기록인지 — 서버 한 곳에서 정하고 화면·텔레그램은 이 표시(drop)만 따른다 (목록이 세 곳에 따로 있어 어긋났다)."""
+    return not str(reason).startswith(NOT_COUNTED)
 # 밀림·재연결 알림 기준 (DESIGN 11-D 11) — '우리 문제'일 때만 눈에 띄게
 SLOW_LOG_S = 10        # 밀림 요약을 로그에 남기는 기준 (최대 밀림 또는 지속 시간)
 SLOW_ALERT_DUR_S = 30  # 라이브 1개가 이만큼 넘게 밀리면 알림 박스
@@ -150,11 +157,12 @@ class LiveProc:
         d["relay_pid"] = rp.pid if rp is not None and rp.poll() is None else None
         now = time.time()
         # 경고 판정용: 일부러 한 재시작(설정 적용·매일 자동·재시작 버튼)은 세지 않는다 — 진짜 문제만
-        d["restarts_hour"] = sum(1 for t, r in self.restarts if now - t < 3600 and not r.startswith(NOT_COUNTED))
+        d["restarts_hour"] = sum(1 for t, r in self.restarts if now - t < 3600 and is_drop(r))
         ds = config.day_start(self.sup.settings, now)  # 하루 = 일일 재시작 기준 시각(기본 한국 자정)부터
         day = [m for t, m in self.blips if t >= ds]
         d["blips_day"] = {"n": len(day), "max": round(max(day), 1) if day else 0}
-        d["restarts"] = [{"ts": t, "reason": r} for t, r in list(self.restarts)[-10:]]
+        d["restarts"] = [{"ts": t, "reason": r, "drop": is_drop(r), "quiet": r.startswith(QUIET_RECONNECT)}
+                         for t, r in list(self.restarts)[-10:]]
         # 일부러 한 재시작(폴더 변경·재시작 버튼·매일 자동) 중인지 — 화면에 '영상 교체 중'으로 차분하게
         d["planned"] = bool(self.pending_reason) or (bool(self.intentional) and d.get("state") in ("starting", "restarting"))
         d["starting"] = self.first_run and d.get("state") in ("starting", "restarting")
@@ -511,7 +519,7 @@ class LiveProc:
         now = time.time()
         lv = self.sup.store.get(self.id)
         name = lv.name if lv else self.id
-        recent = sum(1 for t, r in self.restarts if now - t < 3600 and not r.startswith(NOT_COUNTED))
+        recent = sum(1 for t, r in self.restarts if now - t < 3600 and is_drop(r))
         if recent >= int(self.sup.settings["watchdog"]["max_restarts_per_hour"]):
             self.set(message=f"재시작 한도 초과 — {reason}")
             self.event("error", f"{detail} (재시작 한도 초과 — 자동 재시작 안 함)")
@@ -1335,7 +1343,7 @@ class Supervisor:
                 try:
                     reason = p.watch(now)
                     if reason:
-                        recent = sum(1 for t, r in p.restarts if now - t < 3600 and not r.startswith(NOT_COUNTED))
+                        recent = sum(1 for t, r in p.restarts if now - t < 3600 and is_drop(r))
                         lv_ = self.store.get(lid)
                         name = lv_.name if lv_ else lid
                         if recent >= int(wd["max_restarts_per_hour"]):
