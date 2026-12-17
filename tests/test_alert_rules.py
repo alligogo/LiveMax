@@ -336,3 +336,13 @@ def test_v232_is_drop_one_rule_everywhere():
     assert not supervisor.is_drop("느린 지역에서 옮김") and not supervisor.is_drop("느린 IP에서 옮김 · 유튜브 IP 옮김 0.3초")
     assert not supervisor.is_drop("유튜브 짧은 재연결 0.3초")
     assert all(not supervisor.is_drop(p) for p in supervisor.PLANNED)
+
+
+def test_v101_share_default_matches_pool_and_swap_alert_levels(settings):
+    """1.0.1: 설정 기본값이 상수를 덮어 반반이 적용 안 됐던 버그 · 스왑 3분은 기록, 10분 또는 여유 15% 아래면 알림."""
+    from livemax import daemon, ytingest
+    assert settings["yt_ingest"]["primary_share"] == ytingest.PRIMARY_SHARE == 0.5
+    assert daemon.swap_level(1, 60) is None and daemon.swap_level(3, 60) == "record"
+    assert daemon.swap_level(4, 60) is None and daemon.swap_level(10, 60) == "alert" and daemon.swap_level(11, 60) is None
+    assert daemon.swap_level(3, 10) == "alert" and daemon.swap_level(3, None) == "record"
+    assert daemon.release_name("1.0.1") == "1.0.1" and daemon.release_name("1.0.0") == "1.0"

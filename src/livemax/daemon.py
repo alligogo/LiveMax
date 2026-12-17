@@ -23,7 +23,20 @@ from .paths import get_paths
 from .supervisor import Supervisor
 
 log = logging.getLogger("livemax.daemon")
-SWAP_IO_ALERT_PPS = 50  # 스왑 활동 알림 기준: 초당 페이지(4KB) 수, 3분 연속
+SWAP_IO_ALERT_PPS = 50  # 스왑 활동 기준: 초당 페이지(4KB) 수
+SWAP_RECORD_MIN, SWAP_ALERT_MIN = 3, 10  # 1.0.1: 3분 연속이면 기록, 10분 연속이면 알림
+SWAP_LOW_AVAIL_PCT = 15  # 또는 3분 연속 + 실제 여유 메모리가 이 % 아래면 바로 알림
+
+
+def swap_level(hot_min: int, avail_pct: float | None) -> str | None:
+    """1.0.1 (12-17 15:45 우분투 자동 보안 업데이트 3분에 '메모리 부족' 알림 — 방송 영향 0):
+    잠깐 밀려난 건 기록만, 오래 가거나 정말 모자랄 때만 알림. 'alert' · 'record' · None (각 문턱을 넘는 그 분에 한 번)."""
+    low = avail_pct is not None and avail_pct < SWAP_LOW_AVAIL_PCT
+    if hot_min == SWAP_ALERT_MIN or (hot_min >= SWAP_RECORD_MIN and low and hot_min < SWAP_ALERT_MIN):
+        return "alert"
+    if hot_min == SWAP_RECORD_MIN:
+        return "record"
+    return None
 
 
 
@@ -138,7 +151,7 @@ class App:
         flag = self.paths.state / "host" / "reboot-required"
         conn = db.connect(self.paths.db)
         last_ev = (conn.execute("SELECT MAX(id) AS m FROM events").fetchone()["m"] or 0)
-        swap_prev, swap_hot = sysmetrics.read_swap_io(), 0
+        swap_prev, swap_hot, swap_alerted = sysmetrics.read_swap_io(), 0, False
         while not self.stop.wait(60):
             try:
                 # 스왑을 계속 오가는 상태 = 안 쓰던 메모리를 다시 자꾸 꺼내 씀 = 메모리가 정말 모자람 (방송이 느려질 수 있음)
@@ -146,12 +159,25 @@ class App:
                 cur = sysmetrics.read_swap_io()
                 rate, swap_prev = (cur - swap_prev) / 60.0, cur
                 swap_hot = swap_hot + 1 if rate >= SWAP_IO_ALERT_PPS else 0
-                if swap_hot == 3:
-                    msg = (f"메모리 부족 — 스왑을 계속 쓰는 중 (초당 {rate:.0f}페이지). 방송이 느려질 수 있습니다. "
+                if not swap_hot:
+                    swap_alerted = False
+                lt = self.collector.latest
+                avail = (100.0 * (1 - float(lt["mem_used_mb"]) / float(lt["mem_total_mb"]))
+                         if lt.get("mem_total_mb") and lt.get("mem_used_mb") is not None else None)
+                lvl = swap_level(swap_hot, avail)
+                if lvl == "alert" and not swap_alerted:
+                    swap_alerted = True
+                    msg = (f"메모리 부족 — 스왑을 {swap_hot}분째 계속 쓰는 중 (초당 {rate:.0f}페이지"
+                           + (f" · 여유 메모리 {avail:.0f}%" if avail is not None else "") + "). 방송이 느려질 수 있습니다. "
                            "라이브 수를 줄이거나 메모리를 많이 쓰는 라이브를 재시작하세요")
                     log.warning(msg)
                     db.add_event(conn, "error", "system", msg)
                     n.send("system", "메모리 부족 (스왑 사용 중)", msg, dedupe_s=3600)
+                elif lvl == "record":  # 기록만 — 서버 자동 업데이트 같은 잠깐의 밀어냄 (방송 영향 없으면 걱정할 일 아님)
+                    msg = (f"스왑 활동 {swap_hot}분 (초당 {rate:.0f}페이지" + (f" · 여유 메모리 {avail:.0f}%" if avail is not None else "")
+                           + ") — 기록만. 10분 넘게 계속되면 알림")
+                    log.info(msg)
+                    db.add_event(conn, "info", "system", msg)
                 pct = self.collector.latest.get("disk_pct")
                 if pct and pct >= float(self.settings["cleanup"]["disk_warn_percent"]):
                     n.send("system", f"디스크 {pct:.0f}% 사용 중", "비디오·음악 파일을 정리하세요", dedupe_s=6 * 3600)
