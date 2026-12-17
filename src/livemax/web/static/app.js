@@ -103,7 +103,11 @@ function setServerName(n) {
   SERVER_NAME = (n || "").trim();
   document.title = SERVER_NAME ? `LiveMax ${SERVER_NAME}` : "LiveMax";
 }
-const brandParts = () => [h("img", { class: "logo", src: "/assets/logo.png", alt: "" }), h("b", {}, "LiveMax"), SERVER_NAME ? h("span", { class: "srv" }, SERVER_NAME) : null];
+let RELEASE = "", BUILD = "";  // 1.0: 공식 버전 (예 1.0.0) · 빌드 커밋 sha
+// 공식 버전 이름: "1.0.0" → v1.0, "1.0.2" → v1.0.2 (1.0 전 기록은 커밋 앞 7자리)
+const relName = (rel) => (rel ? "v" + String(rel).replace(/^(\d+\.\d+)\.0$/, "$1") : "");
+const brandParts = () => [h("img", { class: "logo", src: "/assets/logo.png", alt: "" }), h("b", {}, "LiveMax"), SERVER_NAME ? h("span", { class: "srv" }, SERVER_NAME) : null,
+  RELEASE ? h("span", { class: "rel", title: `LiveMax ${relName(RELEASE)}` + (BUILD ? ` · 빌드 ${BUILD.slice(0, 7)}` : "") }, relName(RELEASE)) : null];
 
 // ------------------------------------------------------------------ 레이아웃
 let pollTimer = null;
@@ -474,6 +478,9 @@ const isDrop = (r) => (typeof r.drop === "boolean" ? r.drop : !PLANNED.test(r.re
 const isQuiet = (r) => (typeof r.quiet === "boolean" ? r.quiet : QUIET.test(r.reason || ""));
 const drops = (lv) => sessionR(lv).filter(isDrop);
 const quietDrops = (lv) => sessionR(lv).filter(isQuiet);
+// 1.0: '끊김' 숫자 = 시청자가 끊김을 볼 만한 것만 (검진 ✗ 기준 — 밀림 8초+·재접속 3초+·소리 없음 등). 서버가 정해 준다.
+// 재연결·자동 대피·짧은 밀림은 기록만 (카드에 회색). 예전 서버(표시 없음)면 예전 방식대로.
+const viewerCuts = (lv) => (Array.isArray(lv.viewer_cuts) ? lv.viewer_cuts.filter((c) => c.ts >= dayStart()) : drops(lv));
 
 // 라이브 화면 맨 위 미니 관제: 가동률(송출하려는 라이브 중 정상 비율)과 상태 수. 맑음(파랑)/주의(보라)/심각(빨강)
 // 미니 관제·시스템 칸이 같은 기준으로 센다.
@@ -495,8 +502,8 @@ function liveCounts(ov) {
 function pulseBox(ov) {
   const n = liveCounts(ov);
   const active = n.active, idle = n.idle;
-  // 끊김은 '하루'(일일 재시작 기준 시각, 기본 한국 자정부터) 동안의 진짜 끊김 — 일부러 한 재시작·업데이트·유튜브 짧은 재연결 제외
-  const dropCnt = active.reduce((a, l) => a + drops(l).length, 0);
+  // 끊김은 '하루'(일일 재시작 기준 시각, 기본 한국 자정부터) 동안 시청자가 볼 만한 끊김만 (1.0)
+  const dropCnt = active.reduce((a, l) => a + viewerCuts(l).length, 0);
   const level = !active.length ? "idle" : n.down ? "bad" : n.warn ? "warn" : "good";
   const pct = active.length ? Math.floor((n.ok / active.length) * 100) : null;
   const icon = { good: "sun", warn: "cloud", bad: "storm", idle: "idle" }[level];
@@ -515,7 +522,7 @@ function pulseBox(ov) {
         "메모리 ", h("b", {}, `${Math.round(mem)}%`)) : null) : null,
     h("div", { class: "p-stats" },
       stat("라이브", active.length), stat("정상", n.ok), stat("경고", n.warn, n.warn ? "hot" : ""), stat("중단", n.down, n.down ? "hot" : ""),
-      stat("끊김", dropCnt, dropCnt ? "hot" : "", "오늘(일일 재시작 시각, 기본 자정부터) 끊긴 횟수 — 일부러 한 재시작·업데이트·5초 안의 유튜브 재연결 제외. 어느 라이브인지는 각 카드에 (누르면 로그)", "(1일)"),
+      stat("끊김", dropCnt, dropCnt ? "hot" : "", "오늘(일일 재시작 시각, 기본 자정부터) 시청자가 끊김을 볼 만한 횟수 — 밀림 8초 이상·유튜브 재접속 3초 이상·소리 없음 등 (건강검진 ✗ 와 같은 기준). 짧은 재연결·자동 대피·짧은 밀림은 기록만 (각 카드에 회색 · 건강검진). 어느 라이브인지는 각 카드에", "(1일)"),
       n.st ? stat("시작 중", n.st, "dim", "켜지는 중 (시작 버튼·업데이트 직후 순서대로 — 정상 과정)") : null,
       n.re ? stat("재시작", n.re, "dim", "다시 켜지는 중 (끊겨서 자동으로 다시 켜거나 재시작 버튼)") : null,
       idle ? stat("대기", idle, "dim", "꺼 둔 라이브") : null));
@@ -524,13 +531,15 @@ function pulseBox(ov) {
 // 이번 방송(세션) 동안 자동 재연결·재시작 횟수 — 가동 시간 대신 "몇 번 끊겼다 붙었나"를 보여준다
 function reconnects(lv) {
   if (!lv.session_started_at) return null;
-  const list = drops(lv), quiet = quietDrops(lv), b = lv.blips_day;
-  const tip = (rs) => rs.map((r) => `${fmt.time(r.ts)} ${r.reason}`).join("\n");
+  const cuts = viewerCuts(lv), list = drops(lv), quiet = quietDrops(lv), b = lv.blips_day;
+  const tip = (rs) => rs.map((r) => `${fmt.time(r.ts)} ${r.reason || r.what || ""}`).join("\n");
   const out = [];
-  if (list.length) {
-    const last = list[list.length - 1];
-    out.push(logClick(lv, h("span", { class: "warnline", title: tip(list) }, `재연결 ${list.length}회 (1일 · 최근 ${fmt.clock(last.ts)})`)));
+  if (cuts.length) {  // 1.0: 시청자가 볼 만한 끊김만 강조
+    const last = cuts[cuts.length - 1];
+    out.push(logClick(lv, h("span", { class: "warnline", title: tip(cuts) }, `끊김 ${cuts.length}회 (1일 · 최근 ${fmt.clock(last.ts)})`)));
   }
+  // 재연결(다시 붙음·프로그램 다시 켜짐)은 기록 — 회색 (시청자가 볼 만큼이었으면 위 '끊김' 에 들어감)
+  if (Array.isArray(lv.viewer_cuts) && list.length) out.push(logClick(lv, h("span", { class: "faint", title: tip(list) + "\n(기록 — 시청자 영향 없음)" }, `재연결 ${list.length}회 (1일)`)));
   // 아래 둘은 알림 없이 회색으로만 — 시청자가 못 느끼는 수준 (유튜브 쪽 출렁임)
   if (quiet.length) out.push(logClick(lv, h("span", { class: "faint", title: tip(quiet) + "\n(5초 안에 다시 붙음 — 시청자 영향 없음)" }, `유튜브 재연결 ${quiet.length}회 (1일)`)));
   if (b && b.n) out.push(logClick(lv, h("span", { class: "faint", title: "오늘(일일 재시작 시각부터) 1초 넘게 밀린 횟수 (유튜브 쪽 출렁임 — 알림 없음)" }, `밀림 ${b.n}회 · 최대 ${fmt.num(b.max, 1)}초 (1일)`)));
@@ -1500,7 +1509,8 @@ async function showSystem() {
     h("div", {},
       serverCard(s, card),
       card("업데이트",
-        h("p", {}, "현재 버전: ", h("b", { class: "mono" }, (s.version || "").slice(0, 7))),
+        h("p", {}, "현재 버전: ", s.release ? h("b", {}, "LiveMax ", relName(s.release), " ") : null,
+          h("span", { class: s.release ? "mono small faint" : "mono" }, s.release ? `(빌드 ${(s.version || "").slice(0, 7)})` : (s.version || "").slice(0, 7))),
         // 지금 GitHub 에 올라와 있는 최신 이미지와 비교한 결과 (30분마다 + 이 화면을 열 때 확인)
         ({ latest: h("p", { class: "upd ok" }, "✓ 최신 버전입니다"),
            available: h("p", { class: "upd new" }, "새 버전이 있습니다", s.update_check.latest_short ? h("b", { class: "mono" }, " " + s.update_check.latest_short) : null, " — 아래 버튼을 누르세요"),
@@ -1612,7 +1622,11 @@ function serverCard(s, card) {
 
 // ------------------------------------------------------------------ 건강검진 (v2.19)
 // 판정은 '시청자가 끊김·무음을 겪었을 가능성' 기준. 서버 숫자는 최적화 참고로 따로 (접힘).
-const HV = { ok: ["✓", "정상"], warn: ["△", "주의"], bad: ["✗", "시청자 영향"] };
+// 1.0: 그날 판정은 ✗ 가 있을 때만 ✗, 아니면 ✓ (△ 는 '기록 N' 으로 작게). warn = 1.0 전에 저장된 날 → ✓ 로
+const HV = { ok: ["✓", "정상"], warn: ["✓", "정상"], bad: ["✗", "시청자 영향"] };
+const HV_EV = { bad: "✗", warn: "△" };  // 사건 한 줄 표시 (△ = 기록)
+const hVerdict = (r) => (r.verdict === "bad" ? "bad" : "ok");
+const verName = (r) => relName(r.release) || String(r.version || "").slice(0, 7);
 const H_KIND = { slow: "밀림", reconnect: "유튜브 재접속", no_audio: "소리 없음", no_video: "영상 없음", no_input: "입력 없음", stall: "중계기 멈춤", down: "송출 중단",
   ffmpeg_exit: "송출 프로그램 예상 밖 종료", ip_move: "유튜브 IP 옮김 (계획)" };
 let HEALTH_SEL = null, HEALTH_ITEM = "bad";
@@ -1628,7 +1642,7 @@ const hKst = (ts) => { const d = new Date(ts * 1000 + 9 * 3600 * 1000); return `
 // 10일 추이 항목: [키, 이름, 값 뽑기, 단위]
 const H_ITEMS = [
   ["bad", "✗ 시청자 영향", (r) => r.counts.bad, "건"],
-  ["warn", "△ 영향 가능", (r) => r.counts.warn, "건"],
+  ["warn", "△ 기록 (시청자 영향 없음)", (r) => r.counts.warn, "건"],
   ["ok", "정상 라이브", (r) => (r.lives_total ? r.lives_ok : null), "개"],
   ["prog", "우리 프로그램 원인", (r) => r.counts.ours_program, "건"],
   ["cpu", "CPU 평균", (r) => r.server.cpu_avg, "%"],
@@ -1665,23 +1679,27 @@ function renderHealth(root, d) {
   const strip = h("div", { class: "hd-strip" }, recent.map((r) => {
     const [mk, lb] = HV[r.verdict] || HV.ok;
     const upd = prevVer(r) && r.version && prevVer(r) !== r.version;
-    return h("button", { class: `hd-day v-${r.verdict}` + (r.day === HEALTH_SEL ? " on" : ""), title: lb,
+    const rec = r.verdict !== "bad" && r.counts?.warn ? r.counts.warn : 0;
+    return h("button", { class: `hd-day v-${hVerdict(r)}` + (r.day === HEALTH_SEL ? " on" : ""),
+      title: lb + (rec ? ` · 기록 ${rec}건 (시청자 영향 없음 — △ 밀림 ${r.thresholds?.warn_s ?? 5}초+ 등)` : "") + (r.release ? ` · LiveMax ${relName(r.release)} (${String(r.version || "").slice(0, 7)})` : ""),
       onclick: () => { HEALTH_SEL = r.day; renderHealth(root, d); } },
       h("span", { class: "hd-date" }, r.day === "지금" ? "지금 (24시간)" : r.day.slice(5)),
       h("b", { class: "hd-mk" }, mk), h("span", { class: "hd-av" }, hOk(r)),
-      h("span", { class: "hd-ver" + (upd ? " upd" : "") }, upd ? `업데이트 ${String(r.version).slice(0, 7)}` : String(r.version || "").slice(0, 7)));
+      rec ? h("span", { class: "hd-rec" }, `기록 ${rec}`) : null,
+      h("span", { class: "hd-ver" + (upd ? " upd" : "") }, upd ? `업데이트 ${verName(r)}` : verName(r)));
   }));
   const c = sel.counts, s = sel.server;
   const evRow = (e) => h("div", { class: `hd-ev s-${e.sev}` },
-    h("span", { class: "hd-ev-mk" }, (HV[e.sev] || ["·"])[0]), h("span", { class: "hd-ev-t" }, hKst(e.ts)),
+    h("span", { class: "hd-ev-mk" }, HV_EV[e.sev] || "·"), h("span", { class: "hd-ev-t" }, hKst(e.ts)),
     h("span", { class: "hd-ev-n" }, e.name || e.live || "-"),
     h("span", {}, H_KIND[e.kind] || e.kind, e.kind === "slow" ? ` 최대 ${e.max_delay}초 (${Math.round(e.sec || 0)}초 동안)` : e.sec != null ? ` ${(+e.sec).toFixed(1)}초` : "",
-      e.together > 1 ? ` · 같은 순간 ${e.together}개` : "", e.rescued ? h("span", { class: "hd-rescued", title: "6초 넘게 밀려 막히기 전에 다른 지역으로 옮김 (공백 0.2초 안팎) — 장치가 막아 낸 것" }, " · 자동 대피") : ""),
+      e.together > 1 ? ` · 같은 순간 ${e.together}개` : "", e.rescued ? h("span", { class: "hd-rescued", title: "6초 넘게 밀려 막히기 전에 다른 IP로 옮김 (공백 0.2초 안팎) — 장치가 막아 낸 것" }, " · 자동 대피") : ""),
     h("span", { class: "hd-ev-c" }, e.cause || ""));
   const bad = sel.events.filter((e) => e.sev === "bad"), warn = sel.events.filter((e) => e.sev === "warn");
   const [vmk, vlb] = HV[sel.verdict] || HV.ok;
-  const head = h("div", { class: `card hd-head v-${sel.verdict}` }, h("div", { class: "card-body" },
-    h("div", { class: "hd-big" }, h("b", {}, vmk, " ", vlb), h("span", {}, sel.day === "지금" ? "최근 24시간 (아직 저장 전)" : `${sel.day} 아침 검진 (지난 24시간)`)),
+  const head = h("div", { class: `card hd-head v-${hVerdict(sel)}` }, h("div", { class: "card-body" },
+    h("div", { class: "hd-big" }, h("b", {}, vmk, " ", vlb), h("span", {}, sel.day === "지금" ? "최근 24시간 (아직 저장 전)" : `${sel.day} 아침 검진 (지난 24시간)`,
+      sel.verdict !== "bad" && c.warn ? h("span", { class: "hd-rec" }, ` · 기록 ${c.warn}건`) : null)),
     sel.summary ? h("div", { class: "hd-summary" }, sel.summary) : null,
     h("div", { class: "hd-kpis" },
       h("div", {}, h("b", {}, sel.lives_total ? `정상 ${sel.lives_ok}/${sel.lives_total}` : hAvail(sel)),
@@ -1690,13 +1708,13 @@ function renderHealth(root, d) {
         h("span", {}, sel.lives_total
           ? (sel.lives_bad ? `✗ 영향 라이브 · 가장 길게 ${sel.longest_s}초 · 사건 ${(sel.episodes || []).length}번 (${(sel.episodes || []).slice(0, 3).map((e) => hKst(e.ts)).join(", ")})` : `✗ 시청자 영향 (${sel.thresholds.crit_s}초+) 없음`)
           : `✗ 시청자 영향 (${sel.thresholds.crit_s}초+)`)),
-      h("div", {}, h("b", {}, c.warn), h("span", {}, `△ 영향 가능 (${sel.thresholds.warn_s}초+)` + (c.rescued ? ` · 그중 자동 대피 ${c.rescued}` : ""))),
+      h("div", {}, h("b", {}, c.warn), h("span", {}, `△ 기록 (${sel.thresholds.warn_s}초+ · 시청자 영향 없음, 알림 없음)` + (c.rescued ? ` · 그중 자동 대피 ${c.rescued}` : ""))),
       h("div", {}, h("b", {}, c.ours_program), h("span", {}, "우리 프로그램 원인 (고칠 것)"))),
     Object.keys(sel.causes || {}).length ? h("div", { class: "hd-causes" }, "원인: ",
       Object.entries(sel.causes).sort((a, b) => b[1] - a[1]).map(([k, v]) => h("span", { class: "hd-cause" + (k === "우리 프로그램" ? " ours" : "") }, `${k} ${v}`))) : null));
   const evCard = h("div", { class: "card" }, h("div", { class: "card-head" }, "시청자 경험 — 사건"),
     h("div", { class: "card-body" }, (bad.length || warn.length) ? [...bad, ...warn].map(evRow)
-      : h("div", { class: "muted small" }, "시청자 영향·영향 가능 사건 없음"),
+      : h("div", { class: "muted small" }, "시청자 영향(✗)·기록(△) 사건 없음"),
       h("p", { class: "hint", style: "margin-top:10px" },
         s.minor_reconnect != null
           ? `짧은 재연결(1초 미만) ${s.minor_reconnect}번 · 짧은 밀림(5초 미만) ${s.minor_slow}건 · 업데이트·재시작 직후(우리가 한 일) ${s.ours}건은 판정에서 뺐습니다.`
@@ -1708,10 +1726,10 @@ function renderHealth(root, d) {
       ...Array.from({ length: 24 }, (_, i) => {
         const v = r.hourly?.[i] || r.hourly?.[String(i)] || [0, 0, 0];
         const n = v[0] + v[1], lvl = v[0] ? "b" : v[1] ? "w" : "";
-        return h("span", { class: "hd-hm-c " + lvl, title: `${r.day} ${i}시 — ✗ ${v[0]} · △ ${v[1]} · 라이브 평균 ${v[2]}개` }, n ? String(n) : "");
+        return h("span", { class: "hd-hm-c " + lvl, title: `${r.day} ${i}시 — ✗ ${v[0]} · △ 기록 ${v[1]} · 라이브 평균 ${v[2]}개` }, n ? String(n) : "");
       }))));
   const hmCard = h("div", { class: "card" }, h("div", { class: "card-head" }, "시간대 (한국) — 10일"),
-    h("div", { class: "card-body" }, hm, h("p", { class: "hint" }, "칸 숫자 = 그 시간 ✗+△ 건수 (✗ 있으면 진한 칸). 한국 0~7시 = 캐나다 동부(OVH 서버) 오전 10시~오후 5시.")));
+    h("div", { class: "card-body" }, hm, h("p", { class: "hint" }, "칸 숫자 = 그 시간 ✗+△(기록) 건수 (✗ 있으면 진한 칸). 한국 0~7시 = 캐나다 동부(OVH 서버) 오전 10시~오후 5시.")));
   // 10일 추이 (항목을 누르면 바뀜)
   const it = H_ITEMS.find((x) => x[0] === HEALTH_ITEM) || H_ITEMS[0];
   const vals = days.map((r) => { try { return it[2](r); } catch (e) { return null; } });
@@ -1738,9 +1756,11 @@ function renderHealth(root, d) {
         ["유튜브 IP", !ing.ips ? "-" : ing.near == null
           ? `쓸 수 있는 ${ing.ips}곳 · 붙은 ${ing.used}곳 · 한 곳 최대 ${ing.max}개`  // 옛 기록 (v2.21 이전)
           : `가깝고 빠른 ${ing.near}곳 (모음 ${ing.ips}) · 붙은 ${ing.used}곳 · 한 곳 최대 ${ing.max}개`
-            + (ing.far_used ? ` · 먼 곳에 ${ing.far_used}개 (가까운 지역이 30분 넘게 정상이면 1분에 하나씩 되돌림)` : "")],
+            + (ing.far_used ? ` · 먼 곳에 ${ing.far_used}개 (가까운 지역이 30분 넘게 정상이면 1분에 하나씩 되돌림)` : "")
+            + ((ing.ip_sick || []).length ? ` · 20분 넘게 느린 IP ${ing.ip_sick.length}곳 잠시 뺌 (${ing.ip_sick.join(", ")})`
+              + (ing.sick_used ? ` — 거기 라이브 ${ing.sick_used}개 1분에 하나씩 옮기는 중` : "") + " · 30분 정상이면 다시 씀" : "")],
         ...(ing.site_load && Object.keys(ing.site_load).length ? [["유튜브 지역", Object.entries(ing.site_load).map(([k, n]) => `${k} ${n}개` + (ing.site_target?.[k] != null ? ` (목표 ${ing.site_target[k]})` : "") + ((ing.site_sick || []).includes(k) ? " — 20분 넘게 느려 잠시 빼는 중" : "")).join(" · ")]] : []),
-        ...(s.auto_moves ? [["막히기 전에 옮김", `${s.auto_moves}번 (밀림이 6초 넘어 다른 지역으로)`]] : []),
+        ...(s.auto_moves ? [["막히기 전에 옮김", `${s.auto_moves}번 (밀림이 6초 넘어 다른 IP로)`]] : []),
         ...(s.handoff_n ? [["재시작 공백", `평균 ${s.handoff_avg}초 · 최고 ${s.handoff_max}초 (${s.handoff_n}번 — 유튜브 연결은 유지)`]] : []),
         // v2.30 오래 켜 두는 프로그램 — 1개 평균 (CPU 는 코어 1개 기준). 음악 묶음은 매일 갈아타 '가장 오래 켜진' 이 하루 안팎이어야 정상
         ...(s.procs?.music ? [["음악 묶음", `1개당 CPU ${s.procs.music.cpu}% · 메모리 ${s.procs.music.rss}MB · ${s.procs.music.n}개 · 가장 오래 켜진 ${s.procs.music.age_h}시간`]] : []),
@@ -1791,18 +1811,18 @@ function notifyCard(n, card) {
   };
   const btn = (label, fn, dis, cls) => h("button", { class: "btn " + (cls || ""), disabled: !!dis, onclick: fn }, label);
   const call = async (method, url, body, after) => { try { const r = await api(method, url, body); toast(r.message); if (after) showSystem(); } catch (e) { toast(e.message, true); } };
-  const hc = n.health || { time_kst: "07:00", notify_mode: "daily", warn_s: 5, crit_s: 8 };
+  const hc = n.health || { time_kst: "07:00", notify_mode: "problem", warn_s: 5, crit_s: 8 };
   const hTime = h("input", { class: "input", type: "time", value: hc.time_kst, style: "max-width:140px" });
   const hMode = h("select", { class: "input", style: "max-width:220px" },
-    h("option", { value: "daily", selected: hc.notify_mode === "daily" }, "매일 (안 오면 그 자체가 신호)"),
-    h("option", { value: "problem", selected: hc.notify_mode === "problem" }, "시청자 영향·주의 있을 때만"));
+    h("option", { value: "problem", selected: hc.notify_mode === "problem" }, "시청자 끊김(✗) 있을 때만"),
+    h("option", { value: "daily", selected: hc.notify_mode === "daily" }, "매일 (안 오면 그 자체가 신호)"));
   const hWarn = h("input", { class: "input", type: "number", min: 1, max: 60, value: hc.warn_s, style: "max-width:90px" });
   const hCrit = h("input", { class: "input", type: "number", min: 2, max: 120, value: hc.crit_s, style: "max-width:90px" });
   const healthSec = h("div", { class: "notify-sec" },
     h("div", { class: "notify-h" }, "건강검진 ", h("span", { class: "faint small" }, "— 매일 지난 24시간을 시청자 기준으로 (메뉴 '서버')")),
     h("div", { class: "row", style: "gap:10px;align-items:center;flex-wrap:wrap" }, h("span", {}, "검진·알림 시각 (한국)"), hTime, hMode),
     h("div", { class: "row", style: "gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px" },
-      h("span", {}, "밀림"), hWarn, h("span", {}, "초 이상 = △ 영향 가능 ·"), hCrit, h("span", {}, "초 이상 = ✗ 시청자 영향")),
+      h("span", {}, "밀림"), hWarn, h("span", {}, "초 이상 = △ 기록 (알림 없음) ·"), hCrit, h("span", {}, "초 이상 = ✗ 시청자 영향")),
     h("p", { class: "hint" }, "알림을 끄려면 위 '보낼 알림'에서 '건강검진'을 끄세요 (검진 자체는 매일 돌고 기록됩니다). 기준 초는 유튜브 '나쁨' 기록과 맞춰 가며 조정 — 11-11 9.4초 밀림에 유튜브 '나쁨'."),
     h("button", { class: "btn", onclick: async () => {
       try {
@@ -1852,6 +1872,7 @@ async function route() {
   closeAllModals();
   let sess;
   try { sess = await api("GET", "/api/session"); } catch (e) { return; }
+  RELEASE = sess.release || ""; BUILD = sess.version || "";
   setServerName(sess.server_name);
   LIVES_VIEW = ["list", "cctv"].includes(sess.lives_view) ? sess.lives_view : "grid";
   LIVES_SORT = ["new", "old"].includes(sess.lives_sort) ? sess.lives_sort : "name";

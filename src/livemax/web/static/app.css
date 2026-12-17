@@ -51,6 +51,7 @@ a:focus-visible, button:focus-visible, li:focus-visible { outline: none; filter:
 .brand { display: flex; align-items: center; gap: 10px; font-size: 20px; font-weight: 300; letter-spacing: .5px; }
 .brand b { font-weight: 800; letter-spacing: .2px; }
 .brand .srv { font-weight: 300; color: #d6d6d6; margin-left: -2px; }
+.brand .rel { font-size: 12px; font-weight: 600; color: var(--faint); align-self: flex-end; margin: 0 0 3px -4px; }  /* 1.0 공식 버전 */
 .brand .logo { width: 30px; height: 30px; object-fit: contain; flex: none; position: relative; top: 2px; }
 .brand .logo + b { margin-left: -3px; }
 .login .brand .logo { width: 40px; height: 40px; }
@@ -682,6 +683,7 @@ html.modal-open, html.modal-open body { overflow: hidden; }
 .hd-day .hd-mk { font-size: 22px; line-height: 1.1; }
 .hd-day .hd-av { font-size: 11px; font-variant-numeric: tabular-nums; }
 .hd-day .hd-ver { font-size: 10px; color: var(--faint); }
+.hd-rec { font-size: 10px; color: var(--faint); font-weight: 400; }  /* 1.0: △ 는 기록 — 작게, 색 대신 글자로 */
 .hd-day .hd-ver.upd { color: #fde68a; font-weight: 700; }
 .v-ok .hd-mk, .hd-head.v-ok .hd-big b { color: #38bdf8; }
 .v-warn .hd-mk, .hd-head.v-warn .hd-big b { color: #fde68a; }

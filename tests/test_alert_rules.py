@@ -22,6 +22,11 @@ def _events(paths):
         return [(r["level"], r["message"]) for r in c.execute("SELECT level, message FROM events ORDER BY id")]
 
 
+def _alerts(paths):
+    """사이트 알림 칸에 뜨는 것 (warn·error) — info 는 기록만."""
+    return [(lv, m) for lv, m in _events(paths) if lv in ("warn", "error")]
+
+
 def test_quiet_reconnect_not_counted_or_alerted(paths, settings):
     sup, sent = _sup(paths, settings)
     p = sup.proc("live1")
@@ -29,36 +34,70 @@ def test_quiet_reconnect_not_counted_or_alerted(paths, settings):
     snap = p.snapshot()
     assert snap["restarts_hour"] == 0 and snap["restarts"][-1]["reason"].startswith(supervisor.QUIET_RECONNECT)
     assert _events(paths) == []  # 알림 박스에 안 뜸
-    p._relay_event({"event": "reconnect", "gap": 7.3})  # 5초 넘게 걸리면 알림
-    assert p.snapshot()["restarts_hour"] == 1 and "7.3초" in _events(paths)[-1][1]
+    p._relay_event({"event": "reconnect", "gap": 7.3})  # 5초 넘게 → 기록 (1.0: 알림은 '시청자 끊김' 하나로)
+    assert p.snapshot()["restarts_hour"] == 1 and "7.3초" in _events(paths)[-1][1] and _events(paths)[-1][0] == "info"
+    assert _alerts(paths) == [] and sent == []  # 20초 모으는 중
+    sup._flush_viewer(time.time() + supervisor.VIEWER_WAIT_S + 1)
+    assert len(sent) == 1 and sent[0][0] == "down" and "시청자 끊김" in sent[0][1] and "재접속 7.3초" in sent[0][2]
+    assert len(_alerts(paths)) == 1 and _alerts(paths)[0][0] == "error"
 
 
 def test_short_slow_is_silent_long_or_repeated_alerts(paths, settings):
+    """1.0: 밀림은 길든 잦든 기록(info)만 — 시청자가 볼 만큼(8초+)이면 '시청자 끊김' 알림 하나."""
     sup, sent = _sup(paths, settings)
     p = sup.proc("live1")
     p._relay_event({"event": "slow_end", "dur": 8, "max_delay": 3})
     p._relay_event({"event": "slow_end", "dur": 6, "max_delay": 2})
     assert _events(paths) == []
-    p._relay_event({"event": "slow_end", "dur": 7, "max_delay": 2})  # 1시간에 3번째 → 알림 한 번
-    assert "1시간에 밀림 3번" in _events(paths)[-1][1]
-    p._relay_event({"event": "slow_end", "dur": 7, "max_delay": 2})  # 같은 시간 안엔 다시 안 울림
+    p._relay_event({"event": "slow_end", "dur": 7, "max_delay": 2})  # 1시간에 3번째 → 기록 한 번
+    assert "1시간에 밀림 3번" in _events(paths)[-1][1] and _events(paths)[-1][0] == "info"
+    p._relay_event({"event": "slow_end", "dur": 7, "max_delay": 2})  # 같은 시간 안엔 다시 안 남김
     assert len(_events(paths)) == 1
     q = sup.proc("live2")
-    q._relay_event({"event": "slow_end", "dur": 31, "max_delay": 19})  # 30초 넘게 → 알림
-    assert "유튜브 전송 밀림 31초" in _events(paths)[-1][1]
-    assert sent == []  # 라이브 하나의 밀림은 휴대폰으로 안 보냄
+    q._relay_event({"event": "slow_end", "dur": 31, "max_delay": 6.5, "moved": True})  # 30초 넘게 → 기록, 옮겼으면 그렇게
+    assert "유튜브 전송 밀림 31초" in _events(paths)[-1][1] and "막히기 전에 다른 IP로 옮김" in _events(paths)[-1][1]
+    sup._flush_viewer(time.time() + 60)
+    assert sent == [] and _alerts(paths) == []  # △(6.5초)는 시청자 끊김 아님 → 알림 없음
+    q._relay_event({"event": "slow_end", "dur": 20, "max_delay": 10.4})  # ✗ 8초+
+    assert "연결은 유지됨" in _events(paths)[-1][1]
+    sup._flush_viewer(time.time() + supervisor.VIEWER_WAIT_S + 1)
+    assert len(sent) == 1 and "LIVE 2" in sent[0][1] and "밀림 최대 10.4초" in sent[0][2]
+    assert [r["what"] for r in sup.viewer_cuts("live2", 0)] == ["밀림 최대 10.4초"] and sup.viewer_cuts("live1", 0) == []
 
 
 def test_mass_slow_pushes_phone_once(paths, settings):
+    """1.0: 동시 밀림은 기록만 (휴대폰·알림 칸 없음) — 실제로 8초+ 밀리면 그때 '시청자 끊김' 하나로."""
     sup, sent = _sup(paths, settings, n=4)
-    for lid in ("live1", "live2"):
+    for lid in ("live1", "live2", "live3", "live4"):
         sup.proc(lid)._relay_event({"event": "slow_start", "delay": 3})
+    assert sent == [] and _alerts(paths) == []
+    assert sum(1 for lv, m in _events(paths) if lv == "info" and "동시에" in m) == 1  # 10분 안엔 한 번만 기록
+    for lid in ("live1", "live2", "live3"):
+        sup.proc(lid)._relay_event({"event": "slow_end", "dur": 15, "max_delay": 8.5})
+    sup._flush_viewer(time.time() + 5)
+    assert sent == []  # 20초 모으는 중
+    sup._flush_viewer(time.time() + supervisor.VIEWER_WAIT_S + 1)
+    assert len(sent) == 1 and sent[0][1] == "시청자 끊김 3개 라이브" and sent[0][2].count("밀림 최대 8.5초") == 3
+    assert sum(1 for lv, _m in _alerts(paths) if lv == "error") == 1
+
+
+def test_viewer_cut_skips_our_own_restarts(paths, settings):
+    """업데이트·재부팅 뒤 5분, 일일 재시작 뒤 90초 안의 끊김은 '우리가 한 일' (검진과 같은 기준) → 알림 없음."""
+    sup, sent = _sup(paths, settings, n=2)
+    now = time.time()
+    sup.incident(None, "boot", ts=now - 100)
+    sup.incident("live1", "reconnect", sec=4.0, ts=now)
+    sup._flush_viewer(now + 60)
     assert sent == []
-    sup.proc("live3")._relay_event({"event": "slow_start", "delay": 3})
-    assert len(sent) == 1 and sent[0][0] == "down" and "3개" in sent[0][2]
-    sup.proc("live4")._relay_event({"event": "slow_start", "delay": 3})
-    assert len(sent) == 1  # 10분 안엔 한 번만
-    assert any(lv == "error" and "동시에" in m for lv, m in _events(paths))
+    sup._boot_ts = 0.0
+    sup.incident("live2", "planned_restart", ts=now - 30)
+    sup.incident("live2", "no_audio", sec=5, ts=now)
+    sup.incident("live1", "reconnect", sec=2.0, ts=now)  # △ (1~3초) → 기록만
+    sup._flush_viewer(now + 60)
+    assert sent == []
+    sup.incident("live1", "no_audio", sec=5, ts=now)
+    sup._flush_viewer(time.time() + supervisor.VIEWER_WAIT_S + 1)
+    assert len(sent) == 1 and "소리 없음" in sent[0][2]
 
 
 def test_mass_slow_ignores_just_started(paths, settings):
@@ -155,9 +194,11 @@ def test_big_backlog_alerts_even_when_short(paths, settings):
     p = sup.proc("live1")
     p._relay_event({"event": "slow_end", "dur": 18, "max_delay": 17.8, "kbps_out": 433, "kbps_in": 5149})
     ev = _events(paths)
-    assert len(ev) == 1 and ev[0][0] == "warn" and "17.8초" in ev[0][1]
+    assert len(ev) == 1 and ev[0][0] == "info" and "17.8초" in ev[0][1]  # 1.0: 사건 기록 (info)
     p._relay_event({"event": "slow_end", "dur": 12, "max_delay": 4})  # 조금 밀린 것은 여전히 조용히
     assert len(_events(paths)) == 1
+    sup._flush_viewer(time.time() + supervisor.VIEWER_WAIT_S + 1)  # 17.8초 = ✗ → 시청자 끊김 알림 하나
+    assert len(_sent) == 1 and "밀림 최대 17.8초" in _sent[0][2]
 
 
 def test_no_audio_restarts_only_that_live_and_respects_limit(paths, settings):
@@ -209,11 +250,11 @@ def test_mass_slow_names_same_ingest(paths, settings):
     sup, sent = _sup(paths, settings, n=6)
     for lid in ("live1", "live2", "live3"):
         sup.proc(lid)._relay_event({"event": "slow_start", "delay": 3, "peer": "142.250.69.140"})
-    assert "같은 유튜브 수신 서버(142.250.69.140)" in sent[-1][2]
+    assert "같은 유튜브 수신 서버(142.250.69.140)" in _events(paths)[-1][1] and sent == []  # 1.0: 기록만
     sup2, sent2 = _sup(paths, settings, n=6)
     for lid, ip in (("live4", "142.250.69.140"), ("live5", "142.250.117.134"), ("live6", "142.251.30.134")):
         sup2.proc(lid)._relay_event({"event": "slow_start", "delay": 3, "peer": ip})
-    assert "수신 서버 3곳 — 서버나 회선" in sent2[-1][2]
+    assert "수신 서버 3곳 — 서버나 회선" in _events(paths)[-1][1] and sent2 == []
     p = sup.proc("live1")
     p._relay_event({"event": "slow_end", "dur": 31, "max_delay": 19, "peer": "142.250.69.140"})
     assert "유튜브 수신 서버 142.250.69.140" in _events(paths)[-1][1]
@@ -221,7 +262,7 @@ def test_mass_slow_names_same_ingest(paths, settings):
 
 def test_v228_network_slow_not_blamed_on_file_and_same_site_mass_slow_is_yellow(paths, settings):
     """v2.28: 길(회선) 때문에 1시간에 3번 밀린 라이브에 '파일·설정 확인' 을 안 보냄 (11-17 LIVE 28 — 원인은 지역 B 길).
-    같은 지역 IP 여러 곳의 동시 밀림은 노란 알림 · 휴대폰은 '자동 재시작' 분류 (자동으로 피하므로). 여러 지역이면 예전처럼 빨강."""
+    동시 밀림은 1.0 부터 어느 경우든 기록(info)만 — 원인 글(같은 지역·서버나 회선)은 그대로."""
     sup, sent = _sup(paths, settings, n=6)
     sup.yt_pool.summary = lambda: {"site_of": {"142.250.139.134": "지역 B (8ms대)", "64.233.178.134": "지역 B (8ms대)",
                                                "192.178.192.134": "지역 B (8ms대)", "74.125.197.134": "지역 A (2ms대)"}}
@@ -233,12 +274,13 @@ def test_v228_network_slow_not_blamed_on_file_and_same_site_mass_slow_is_yellow(
     for lid, ip in (("live2", "142.250.139.134"), ("live3", "64.233.178.134"), ("live4", "192.178.192.134")):
         sup.proc(lid)._relay_event({"event": "slow_start", "delay": 6, "peer": ip})
     lv, msg = _events(paths)[-1]
-    assert lv == "warn" and "같은 유튜브 지역 B (8ms대)" in msg and sent[-1][0] == "restart"
+    assert lv == "info" and "같은 유튜브 지역 B (8ms대)" in msg and sent == []  # 1.0: 동시 밀림은 기록만
     sup2, sent2 = _sup(paths, settings, n=6)
     sup2.yt_pool.summary = sup.yt_pool.summary
     for lid, ip in (("live4", "142.250.139.134"), ("live5", "74.125.197.134"), ("live6", "64.233.178.134")):
         sup2.proc(lid)._relay_event({"event": "slow_start", "delay": 6, "peer": ip})
-    assert sent2[-1][0] == "down" and "서버나 회선" in sent2[-1][2]
+    lv, msg = _events(paths)[-1]
+    assert lv == "info" and "서버나 회선" in msg and sent2 == []
 
 
 def test_rebalance_sends_one_planned_move_per_minute(paths, settings):
@@ -291,6 +333,6 @@ def test_v232_is_drop_one_rule_everywhere():
     """v2.32: 12-06/07 — 미니 관제만 '끊김 1' (먼 IP 에서 되돌아온 계획된 옮김을 셈). 이제 끊김 판정은 한 곳(is_drop)에서."""
     assert supervisor.is_drop("송출 끊김 — 다시 연결")
     assert not supervisor.is_drop("대피 뒤 되돌리기 — 지역 B → 지역 A")
-    assert not supervisor.is_drop("느린 지역에서 옮김")
+    assert not supervisor.is_drop("느린 지역에서 옮김") and not supervisor.is_drop("느린 IP에서 옮김 · 유튜브 IP 옮김 0.3초")
     assert not supervisor.is_drop("유튜브 짧은 재연결 0.3초")
     assert all(not supervisor.is_drop(p) for p in supervisor.PLANNED)

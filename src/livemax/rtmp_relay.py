@@ -684,6 +684,7 @@ class Relay:
                     # 막힌 곳: 커널 대기열이 컸으면 회선, 중계기가 늦게 깨어났으면 서버(CPU 등)
                     where = "network" if slow["fill"] >= 0.3 and slow["lag"] < 1.0 else "server"
                     _emit({"event": "slow_end", "dur": round(span), "max_delay": round(slow["max"], 1), "peer": slow["peer"],
+                           "moved": bool(self.peer and slow["peer"] and self.peer != slow["peer"]),  # 1.0 밀리다 다른 IP 로 옮겼나
                            "kbps_out": round(kout), "kbps_in": round(kin), "where": where,
                            "kern_kb": slow["kern"] // 1024, "app_kb": slow["app"] // 1024, "lag": round(slow["lag"], 1)})
                 w["slow"], w["calm"] = None, 0

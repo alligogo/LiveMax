@@ -27,7 +27,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from .. import capacity, catalog, channels, config, db, filenames, health, liquidsoap, notify, secrets, thumbs
+from .. import __version__, capacity, catalog, channels, config, db, filenames, health, liquidsoap, notify, secrets, thumbs
 from ..config import ConfigError, Live, live_from_dict
 from ..state import read_json
 from . import auth
@@ -117,7 +117,7 @@ def create_app(core) -> FastAPI:  # core = daemon.App
     @app.get("/api/session")
     def session(request: Request):
         sess = auth.get_session(request.state.conn, request.cookies.get(auth.COOKIE))
-        return {"authenticated": bool(sess), "must_change": auth.must_change(), "version": core.version,
+        return {"authenticated": bool(sess), "must_change": auth.must_change(), "version": core.version, "release": __version__,
                 "username": settings["dashboard"]["username"], "server_name": config.server_name(settings),
                 "lives_view": settings.get("ui", {}).get("lives_view", "grid"),
                 "lives_sort": settings.get("ui", {}).get("lives_sort", "name")}
@@ -197,7 +197,7 @@ def create_app(core) -> FastAPI:  # core = daemon.App
             "song_title": np_.get("title") or (Path(np_.get("file", "")).stem if np_.get("file") else ""),
             "song_artist": np_.get("artist") or "",
             "song_folder": Path(np_["file"]).parent.name if np_.get("file") else "", "restarts_hour": s.get("restarts_hour", 0), "blips_day": s.get("blips_day"),
-            "restarts": s.get("restarts", []), "next_restart": lv.next_restart(settings, minutes=sup.restart_schedule().get(lv.id)).timestamp(),
+            "restarts": s.get("restarts", []), "viewer_cuts": s.get("viewer_cuts", []), "next_restart": lv.next_restart(settings, minutes=sup.restart_schedule().get(lv.id)).timestamp(),
             "key_masked": key_masked, "key_label": _key_label(lv), "desired": desired,
             "idle_thumb": None if state == "running" else _idle_thumb(lv),
             "cpu": (core.collector.per_live.get(lv.id) or {}).get("cpu"),
@@ -312,7 +312,7 @@ def create_app(core) -> FastAPI:  # core = daemon.App
                               (time.time() - 86400,)).fetchall():
             alerts.append({"id": e["id"], "level": e["level"], "ts": e["ts"], "live": e["live_id"], "message": e["message"]})
         return {
-            "server_time": time.time(), "version": core.version, "uptime_since": core.started_at,
+            "server_time": time.time(), "version": core.version, "release": __version__, "uptime_since": core.started_at,
             "lives": lives, "system": sysd, "channels": [_channel_brief(c) for c in chstore.all()],
             "ingest": sup.yt_pool.summary() if getattr(sup, "yt_pool", None) else None,  # 유튜브 수신 IP 분포 (v2.19)
             "capacity": {"can_add": cap.can_add, "limiting": cap.limiting, "projected_tb": cap.projected_tb,
@@ -525,8 +525,6 @@ def create_app(core) -> FastAPI:  # core = daemon.App
         return int(settings.get("max_lives") or 50)
 
     # ------------------------------------------------------------------ 텔레그램 명령 (읽기 전용)
-    _NOT_DROP = ("일일 재시작", "설정 적용", "사용자 재시작", "유튜브 짧은 재연결")  # 예전 기록(drop 표시 없음)용
-
     def _tg_answer(text: str) -> str | None:
         """텔레그램 대화방 명령 → 답장. /상태 /오늘 /라이브 N /도움말 (영어 /status /today /live N 도 됨)."""
         t = text.strip().lstrip("/").split("@")[0]
@@ -539,10 +537,8 @@ def create_app(core) -> FastAPI:  # core = daemon.App
         chn = {ch["id"]: ch["name"] for ch in ov.get("channels", [])}
         nm = lambda lv: f"{lv['name']}" + (f" ({chn[lv['channel_id']]})" if chn.get(lv.get("channel_id")) else "")
 
-        def drops(lv):
-            st = max(float(lv.get("session_started_at") or 0), ds)
-            return [r for r in lv.get("restarts", []) if r["ts"] >= st
-                    and r.get("drop", not str(r["reason"]).startswith(_NOT_DROP))]  # v2.32 서버가 정한 표시를 따름
+        def drops(lv):  # 1.0: '끊김' = 시청자가 볼 만한 것(검진 ✗ 기준)만 — 짧은 재연결·자동 대피·밀림은 기록만
+            return [r for r in lv.get("viewer_cuts") or [] if r["ts"] >= ds]
 
         if cmd in ("상태", "status"):
             act = [lv for lv in lives if lv.get("desired")]
@@ -1180,7 +1176,7 @@ def create_app(core) -> FastAPI:  # core = daemon.App
             disk.append({"label": label, "bytes": sum(f.stat().st_size for f in p.rglob("*") if f.is_file()) if p.exists() else 0})
         sess = request.state.session
         return {
-            "version": core.version, "uptime_since": core.started_at, "disk": disk,
+            "version": core.version, "release": __version__, "uptime_since": core.started_at, "disk": disk,
             "reboot_required": REBOOT_FLAG.exists(),
             "reboot_packages": REBOOT_FLAG.with_suffix(".pkgs").read_text().split() if REBOOT_FLAG.with_suffix(".pkgs").exists() else [],
             "settings": {"restart_base_utc": settings["restart"]["base_utc"], "server_name": config.server_name(settings),

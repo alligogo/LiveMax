@@ -33,7 +33,7 @@ from collections import deque
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from . import channels, concat, config, db, ffmpeg_cmd, liquidsoap, rtmp_relay, ytingest, secrets, sysmetrics, tls_relay
+from . import channels, concat, config, db, ffmpeg_cmd, health, liquidsoap, rtmp_relay, ytingest, secrets, sysmetrics, tls_relay
 from .config import ConfigError, LiveStore
 from .logsetup import UTCFormatter, FMT
 from .paths import Paths
@@ -63,7 +63,7 @@ PLANNED = ("일일 재시작", "설정 적용", "사용자 재시작")  # 일부
 # 유튜브가 끊고 중계기가 5초 안에 다시 붙은 것 — 시청자 영향 없음. 카드에 회색으로만, 끊김·경고·재시작 한도엔 안 셈 (DESIGN 11-D 11)
 QUIET_RECONNECT = "유튜브 짧은 재연결"
 # v2.32: 관리 프로그램이 일부러 한 '계획된 옮김'(0.3초 안팎) — v2.28·v2.31 에 생겼지만 어디에도 안 넣어 화면 '끊김 1'·재시작 한도에 셌다
-MOVE_NOTES = ("대피 뒤 되돌리기", "느린 지역에서 옮김")
+MOVE_NOTES = ("대피 뒤 되돌리기", "느린 IP에서 옮김", "느린 지역에서 옮김")  # 마지막 = 1.0 전 이름
 NOT_COUNTED = PLANNED + MOVE_NOTES + (QUIET_RECONNECT,)
 
 
@@ -72,12 +72,13 @@ def is_drop(reason: str) -> bool:
     return not str(reason).startswith(NOT_COUNTED)
 # 밀림·재연결 알림 기준 (DESIGN 11-D 11) — '우리 문제'일 때만 눈에 띄게
 SLOW_LOG_S = 10        # 밀림 요약을 로그에 남기는 기준 (최대 밀림 또는 지속 시간)
-SLOW_ALERT_DUR_S = 30  # 라이브 1개가 이만큼 넘게 밀리면 알림 박스
-SLOW_ALERT_DELAY_S = 10  # 또는 못 보낸 영상이 이만큼(초) 넘게 쌓였으면 알림 박스 — 짧아도 시청자가 끊김을 겪는다
+SLOW_ALERT_DUR_S = 30  # 라이브 1개가 이만큼 넘게 밀리면 기록 (1.0 전에는 알림 박스 — 이제 알림은 시청자 끊김(✗)만)
+SLOW_ALERT_DELAY_S = 10  # 또는 못 보낸 영상이 이만큼(초) 넘게 쌓였으면 기록 — 8초 넘으면 '시청자 끊김' 알림이 따로 감
                          # (실제: 18초 동안 최대 17.8초 밀리고 3초 만에 재접속한 사건이 '30초 미만·재접속 5초 이하'라 조용히 넘어갔다)
 SLOW_REPEAT_N = 3      # 같은 라이브가 1시간에 이만큼 밀리면 알림 박스
+VIEWER_WAIT_S = 20     # 1.0 시청자 끊김(✗) 사건을 이만큼 모아 알림 하나로 (같은 순간 여러 라이브)
 QUIET_GAP_S = 5.0      # 유튜브 재연결이 이 안에 붙으면 조용히
-MASS_SLOW_N = 3        # 라이브 이만큼이 같은 순간 밀리면 서버·회선 문제 → 휴대폰 알림
+MASS_SLOW_N = 3        # 라이브 이만큼이 같은 순간 밀리면 서버·회선 문제로 기록 (1.0: 휴대폰 알림 없음 — ✗ 면 '시청자 끊김' 으로)
 LIQUIDSOAP = "liquidsoap"
 # 켤 때 표준 라이브러리 전체 검사를 건너뛴다: 시작 CPU 약 5.9초 → 1.0초 (4코어 서버 순간 15% → 3%),
 # 쓰지 않는 옛 함수 묶음은 안 읽어 메모리 약 -9MB (DESIGN 11-C A안). 스크립트 자체 검사는 테스트(--check)에서 정식으로 한다.
@@ -163,6 +164,7 @@ class LiveProc:
         d["blips_day"] = {"n": len(day), "max": round(max(day), 1) if day else 0}
         d["restarts"] = [{"ts": t, "reason": r, "drop": is_drop(r), "quiet": r.startswith(QUIET_RECONNECT)}
                          for t, r in list(self.restarts)[-10:]]
+        d["viewer_cuts"] = self.sup.viewer_cuts(self.id, ds)  # 1.0: '끊김' 숫자는 시청자가 볼 만한 것(✗)만
         # 일부러 한 재시작(폴더 변경·재시작 버튼·매일 자동) 중인지 — 화면에 '영상 교체 중'으로 차분하게
         d["planned"] = bool(self.pending_reason) or (bool(self.intentional) and d.get("state") in ("starting", "restarting"))
         d["starting"] = self.first_run and d.get("state") in ("starting", "restarting")
@@ -408,7 +410,8 @@ class LiveProc:
             if self.desired and not reason:
                 self.restarts.append((time.time(), f"송출 끊김 rc={rc}"))
                 self.crash_at = (time.time(), rc)
-                self.event("error", f"ffmpeg 종료 rc={rc} (가동 {int(ran)}초) — 재기동")
+                # 1.0: 기록만 — 시청자가 끊김을 볼 만큼(8초+) 비었으면 '시청자 끊김' 알림이 따로 감 (사건 ffmpeg_exit)
+                self.event("info", f"ffmpeg 종료 rc={rc} (가동 {int(ran)}초) — 재기동")
                 self.sup.notify("restart", f"{live.name}: 송출 프로그램 종료 — 자동 재시작", f"ffmpeg rc={rc}, 가동 {int(ran)}초")
                 self.set(state="restarting", message=f"ffmpeg 종료 rc={rc}")
             return ran >= 300
@@ -449,16 +452,16 @@ class LiveProc:
             if sec >= 30:
                 self._auto_restart("입력 없음", f"송출 프로그램이 {sec:.0f}초째 아무것도 안 보냄 — 다시 띄움")
             else:
-                self.event("warn", f"송출 프로그램이 {sec:.0f}초째 아무것도 안 보냄 (음악 프로그램이 다시 켜지는 중이면 곧 이어짐)")
+                self.event("info", f"송출 프로그램이 {sec:.0f}초째 아무것도 안 보냄 (음악 프로그램이 다시 켜지는 중이면 곧 이어짐)")
             return
         if kind == "input_back":
-            self.event("warn", f"송출 프로그램이 다시 보내기 시작 — {ev.get('sec')}초 동안 유튜브로 영상·소리가 안 나감")
+            self.event("info", f"송출 프로그램이 다시 보내기 시작 — {ev.get('sec')}초 동안 유튜브로 영상·소리가 안 나감")
             return
         if kind == "stall":
             self.sup.incident(self.id, "stall", sec=ev.get("sec"), peer=self.st.get("peer"), where="server")
             msg = f"중계기가 {ev.get('sec')}초 멈춤 — 그동안 유튜브로 못 보냄 (서버 처리 지연, 회선 아님)"
             if float(ev.get("sec") or 0) >= 3:
-                self.event("warn", msg)
+                self.event("info", msg)
             else:
                 self.log.warning(msg)
             return
@@ -472,19 +475,20 @@ class LiveProc:
             msg = (f"유튜브 전송 밀림 {ev.get('dur')}초 — 최대 {ev.get('max_delay')}초 밀림, "
                    f"유튜브로 {ev.get('kbps_out')}kbps (보낼 양 {ev.get('kbps_in')}kbps)"
                    + (f", 막힌 곳: {where}" if where else "") + (f", 유튜브 수신 서버 {ev['peer']}" if ev.get("peer") else "")
-                   + ". 연결은 유지됨")
+                   + (". 막히기 전에 다른 IP로 옮김" if ev.get("moved") else ". 연결은 유지됨"))
             self.slow_eps.append(now)
             recent = sum(1 for t in self.slow_eps if now - t < 3600)
+            # 1.0: 밀림은 기록만 (사건 칸·검진) — 시청자가 볼 만큼(8초+) 밀렸으면 '시청자 끊김' 알림이 따로 감
             if dur >= SLOW_ALERT_DUR_S or mx >= SLOW_ALERT_DELAY_S:
-                self.event("warn", msg)
+                self.event("info", msg)
             elif recent >= SLOW_REPEAT_N and now - self.slow_alert_at > 3600:
                 self.slow_alert_at = now
                 if ev.get("where") == "network":  # v2.28: 길(회선) 문제는 이 라이브 탓이 아님 — 파일·설정 확인으로 보내지 않는다
                     site = (self.sup.yt_pool.summary().get("site_of") or {}).get(ev.get("peer") or "", "")
-                    self.event("warn", f"1시간에 밀림 {recent}번 — 유튜브 {site or '수신 서버'} 쪽 길이 자주 막힘 "
-                                       f"(이 라이브 문제 아님 · 6초 넘으면 자동으로 다른 지역으로 피함) (마지막: {msg})")
+                    self.event("info", f"1시간에 밀림 {recent}번 — 유튜브 {site or '수신 서버'} 쪽 길이 자주 막힘 "
+                                       f"(이 라이브 문제 아님 · 6초 넘으면 자동으로 다른 IP로 피함) (마지막: {msg})")
                 else:
-                    self.event("warn", f"1시간에 밀림 {recent}번 — 이 라이브의 파일·설정을 확인해 보세요 (마지막: {msg})")
+                    self.event("info", f"1시간에 밀림 {recent}번 — 이 라이브의 파일·설정을 확인해 보세요 (마지막: {msg})")
             elif dur >= SLOW_LOG_S or mx >= SLOW_LOG_S:  # 짧은 밀림은 숫자 기록(DB)과 카드 '최근 24시간 밀림'에만
                 self.log.warning(msg + f" (커널 대기 {ev.get('kern_kb')}KB · 중계기 {ev.get('app_kb')}KB · 멈칫 {ev.get('lag')}초)")
             return
@@ -492,10 +496,10 @@ class LiveProc:
             self.sup.note_slow(self.id, False)
             gap = float(ev.get("gap") or 0)
             bad_ip = ev.get("from") or self.st.get("peer")  # v2.24: 문제가 난 IP (다시 붙은 새 IP 가 아니라)
-            if ev.get("auto"):  # v2.23 밀림이 쌓여 막히기 전에 다른 지역으로 옮김 — 대응한 것 (밀림 자체는 따로 기록됨)
-                self.restarts.append((time.time(), f"{QUIET_RECONNECT} {gap:.1f}초 (막히기 전에 다른 지역으로)"))
+            if ev.get("auto"):  # v2.23 밀림이 쌓여 막히기 전에 다른 IP 로 옮김 — 대응한 것 (밀림 자체는 따로 기록됨)
+                self.restarts.append((time.time(), f"{QUIET_RECONNECT} {gap:.1f}초 (막히기 전에 다른 IP로)"))
                 self.sup.incident(self.id, "auto_move", sec=gap, peer=bad_ip)
-                self.log.warning("유튜브 지역이 막혀 다른 지역으로 옮김 — 공백 %.1f초 (수신 서버 %s)", gap, self.st.get("peer"))
+                self.log.warning("유튜브 수신 IP 가 막혀 다른 IP 로 옮김 — 공백 %.1f초 (수신 서버 %s)", gap, self.st.get("peer"))
                 return
             if ev.get("planned"):  # 자정 재시작 뒤 가깝고 덜 붐비는 수신 IP 로 옮김 — 일부러 한 일 (끊김·알림·한도에 안 셈)
                 note, self.move_note = getattr(self, "move_note", None), None
@@ -509,7 +513,7 @@ class LiveProc:
                 self.log.info("유튜브가 연결을 끊음 → 중계기가 %.1f초 만에 다시 접속 (송출 프로그램은 계속)", gap)
                 return
             self.restarts.append((time.time(), f"유튜브 재접속 {gap:.1f}초"))
-            self.event("warn", f"유튜브가 연결을 끊음 → 중계기가 {gap:.1f}초 만에 다시 접속 (송출 프로그램은 계속)")
+            self.event("info", f"유튜브가 연결을 끊음 → 중계기가 {gap:.1f}초 만에 다시 접속 (송출 프로그램은 계속)")
 
     def _auto_restart(self, reason: str, detail: str) -> None:
         """중계기가 내용 이상(소리 없음·입력 없음)을 알렸을 때 — 그 라이브의 ffmpeg 만 다시 띄운다 (유튜브 연결은 유지).
@@ -525,7 +529,7 @@ class LiveProc:
             self.event("error", f"{detail} (재시작 한도 초과 — 자동 재시작 안 함)")
             self.sup.notify("down", f"{name}: 재시작 한도 초과", f"1시간에 {recent}번 재시작 — {reason}. 확인이 필요합니다", dedupe_s=3600)
             return
-        self.event("warn", detail)
+        self.event("info", detail)  # 1.0: 기록만 (소리 없음·입력 없음이 시청자에게 보일 만큼이면 '시청자 끊김' 알림이 따로 감)
         self.sup.notify("restart", f"{name}: 자동 재시작", detail)
         self.restart(reason)
 
@@ -603,6 +607,15 @@ class LiveProc:
         return None
 
 
+def _vis_what(e: dict) -> str:
+    """1.0 시청자 끊김(✗) 사건을 사람이 읽는 말로."""
+    k = e.get("kind")
+    sec = float(e.get("sec") or 0)
+    return {"slow": f"밀림 최대 {e.get('max_delay')}초", "reconnect": f"유튜브 재접속 {sec:.1f}초", "no_audio": "소리 없음",
+            "no_video": "영상 없음", "no_input": f"입력 없음 {sec:.0f}초", "stall": f"중계기 멈춤 {sec:.1f}초",
+            "ffmpeg_exit": f"송출 프로그램 다시 켜짐 {sec:.1f}초"}.get(k, str(k))
+
+
 class Supervisor:
     def __init__(self, paths: Paths, settings: dict):
         self.paths = paths
@@ -634,6 +647,12 @@ class Supervisor:
             pass
         self._gch: dict[str, str] = {}   # 라이브 id → 자리를 잡을 때의 채널 (채널이 바뀌면 자리를 다시 잡는다)
         self._mass_slow_at = 0.0
+        # 1.0: 시청자가 끊김을 볼 만한 사건(검진 ✗ 기준)만 알림 — 20초 모아 한 번에 (같은 순간 여러 개면 알림 하나)
+        self._vis_lock = threading.Lock()
+        self._vis_pending: list[dict] = []
+        self._vis_log: dict[str, deque] = {}  # 라이브 → [(시각, 무엇)] — 미니 관제·카드 '끊김' (하루)
+        self._boot_ts = 0.0
+        self._planned_ts: dict[str, float] = {}
         self.lock = threading.RLock()
         self.stop_event = threading.Event()
         self.done_today: dict[str, str] = {}
@@ -663,18 +682,73 @@ class Supervisor:
 
     def incident(self, live_id: str | None, kind: str, sec=None, max_delay=None, peer=None, where=None, note=None,
                  ts: float | None = None) -> None:
-        """건강검진용 사건 기록 (v2.19) — 실패해도 송출엔 영향 없게."""
+        """건강검진용 사건 기록 (v2.19) — 실패해도 송출엔 영향 없게. 1.0: 시청자가 끊김을 볼 만한 사건이면 알림 대기열에도."""
+        ts = ts or time.time()
         try:
             with db.session(self.paths.db) as c:
                 c.execute("INSERT INTO incidents(ts, live_id, kind, sec, max_delay, peer, where_, note) VALUES (?,?,?,?,?,?,?,?)",
-                          (ts or time.time(), live_id, kind, float(sec) if sec is not None else None,
+                          (ts, live_id, kind, float(sec) if sec is not None else None,
                            float(max_delay) if max_delay is not None else None, peer, where, note))
         except Exception:  # noqa: BLE001
             log.debug("사건 기록 실패", exc_info=True)
+        try:
+            self._viewer_check(live_id, kind, sec, max_delay, ts)
+        except Exception:  # noqa: BLE001
+            log.debug("시청자 끊김 판정 실패", exc_info=True)
+
+    def _viewer_check(self, live_id, kind: str, sec, max_delay, ts: float) -> None:
+        """1.0: 검진과 같은 기준으로 ✗(시청자 영향)인 사건만 모은다. 업데이트·재부팅 뒤 5분, 일일 재시작 뒤 90초는 '우리가 한 일' 이라 뺌.
+        송출 중단(1분+)은 원래 알림(송출 중단·복구)이 따로 가므로 여기선 안 셈."""
+        if kind == "boot":
+            self._boot_ts = ts
+            return
+        if kind == "planned_restart":
+            if live_id:
+                self._planned_ts[live_id] = ts
+            return
+        if kind in ("down", "ip_move", "auto_move", "handoff"):
+            return
+        hc = health.cfg(self.settings)
+        if health._sev({"kind": kind, "sec": sec, "max_delay": max_delay}, float(hc["warn_s"]), float(hc["crit_s"])) != "bad":
+            return
+        if 0 <= ts - self._boot_ts <= health.OURS_BOOT_S or 0 <= ts - self._planned_ts.get(live_id or "", -1e18) <= health.OURS_RESTART_S:
+            return
+        e = {"at": time.time(), "live": live_id, "kind": kind, "sec": sec, "max_delay": max_delay}
+        with self._vis_lock:
+            self._vis_pending.append(e)
+            if live_id:
+                self._vis_log.setdefault(live_id, deque(maxlen=50)).append((e["at"], _vis_what(e)))
+
+    def viewer_cuts(self, live_id: str, since: float) -> list[dict]:
+        """1.0: 이 라이브의 시청자 끊김(✗) 기록 — since 뒤 것만."""
+        with self._vis_lock:
+            return [{"ts": t, "what": w} for t, w in self._vis_log.get(live_id, ()) if t >= since]
+
+    def _flush_viewer(self, now: float) -> None:
+        """모은 ✗ 사건을 20초 뒤 한 번에: 사이트 알림 칸(빨강) + 휴대폰('송출 중단·오류' 분류)."""
+        with self._vis_lock:
+            if not self._vis_pending or now - self._vis_pending[0]["at"] < VIEWER_WAIT_S:
+                return
+            evs, self._vis_pending = self._vis_pending, []
+        names = self.short_names()
+        lines = [f"· {names.get(e['live'] or '', e['live'] or '-')} {_vis_what(e)}" for e in evs[:5]]
+        if len(evs) > 5:
+            lines.append(f"· 그 밖에 {len(evs) - 5}건")
+        lives = {e["live"] for e in evs}
+        first = names.get(evs[0]["live"] or "", evs[0]["live"] or "")
+        title = f"시청자 끊김 {len(lives)}개 라이브" if len(lives) > 1 else f"{first}: 시청자 끊김"
+        body = "\n".join(lines) + "\n자세한 원인은 건강검진 화면에"
+        log.warning("%s — %s", title, " ".join(lines))
+        try:
+            with db.session(self.paths.db) as c:
+                db.add_event(c, "error", "supervisor", f"{title} — " + " ".join(x[2:] for x in lines))
+        except Exception:  # noqa: BLE001
+            pass
+        self.notify("down", title, body, dedupe_s=0)
 
     def note_slow(self, live_id: str, on: bool, peer: str | None = None) -> None:
-        """라이브 여러 개가 같은 순간 밀리면 서버·회선(우리) 문제 → 휴대폰 알림 (DESIGN 11-D 11).
-        라이브 하나만 밀리는 건 유튜브 쪽 출렁임이라 알리지 않는다. 막 켜진(1분 안) 라이브는 세지 않음."""
+        """라이브 여러 개가 같은 순간 밀리면 서버·회선(우리) 문제 → 기록 (DESIGN 11-D 11).
+        1.0 부터 알림은 없음 — 시청자가 볼 만큼(✗)이면 _viewer_check 가 따로 알린다. 막 켜진(1분 안) 라이브는 세지 않음."""
         now = time.time()
         with self.lock:
             if not on:
@@ -702,19 +776,18 @@ class Supervisor:
         sites = {site_of.get(p_, p_) for p_ in peers if p_ != "?"}
         one_site = len(sites) == 1 and "?" not in peers
         if len(peers) == 1 and "?" not in peers:
-            why = f"모두 같은 유튜브 수신 서버({next(iter(peers))}) — 유튜브 쪽 일시 문제로 보임 · 6초 넘으면 자동으로 다른 지역으로 피함"
+            why = f"모두 같은 유튜브 수신 서버({next(iter(peers))}) — 유튜브 쪽 일시 문제로 보임 · 6초 넘으면 자동으로 다른 IP로 피함"
         elif one_site:
-            why = f"모두 같은 유튜브 {next(iter(sites))} — 그 지역 길 문제로 보임 · 6초 넘으면 자동으로 다른 지역으로 피함"
+            why = f"모두 같은 유튜브 {next(iter(sites))} — 그 지역 길 문제로 보임 · 6초 넘으면 자동으로 다른 IP로 피함"
         else:
             why = f"유튜브 수신 서버 {len(peers - {'?'})}곳 — 서버나 회선 문제일 수 있습니다"
         msg = f"라이브 {n}개가 동시에 유튜브 전송 밀림 — {why} ({names})"
         log.warning(msg)
-        try:
+        try:  # 1.0: 기록만 — 밀림은 대부분 자동 대피로 끝남. 시청자가 볼 만큼(8초+)이면 '시청자 끊김' 알림이 따로 감
             with db.session(self.paths.db) as c:
-                db.add_event(c, "warn" if one_site else "error", "supervisor", msg)
+                db.add_event(c, "info", "supervisor", msg)
         except Exception:  # noqa: BLE001
             pass
-        self.notify("restart" if one_site else "down", f"동시 밀림 {n}개", msg, dedupe_s=600)
 
     def live_label(self, live_id: str) -> str:
         """로그·알림에 쓰는 이름: '서버명 · 라이브명 (채널명) · live13'. 1분 동안 기억 (로그 줄마다 파일을 읽지 않게)."""
@@ -1315,13 +1388,17 @@ class Supervisor:
         if not p or not p.desired or p.st.get("state") != "running" or not isinstance(getattr(p, "relay", None), rtmp_relay.RelayProc):
             return
         why = getattr(self.yt_pool, "rebal_reason", "") or "목표 몫이 모자란 지역으로"
-        p.move_note = "느린 지역에서 옮김" if why.startswith("20분") else "대피 뒤 되돌리기"
+        p.move_note = "느린 IP에서 옮김" if why.startswith("20분") else "대피 뒤 되돌리기"  # 1.0: 느림은 IP 하나씩
         p.move_at = now
-        p.log.info("유튜브 수신 지역 옮기기 (1분에 하나) — %s 에서 %s", p.st.get("peer"), why)
+        p.log.info("유튜브 수신 IP 옮기기 (1분에 하나) — %s 에서 %s", p.st.get("peer"), why)
 
     def loop(self) -> None:
         while not self.stop_event.wait(5):
             now = time.time()
+            try:
+                self._flush_viewer(now)
+            except Exception:  # noqa: BLE001
+                log.exception("시청자 끊김 알림 실패")
             try:
                 self._due_moves(now)
                 if now - self._rebal_at >= 60:

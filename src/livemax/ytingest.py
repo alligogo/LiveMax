@@ -37,15 +37,18 @@ SITE_GAP_X, SITE_GAP_MS = 1.5, 1.0  # v2.23 지역 묶기: 왕복 시간을 정�
 HEALTHY_X, HEALTHY_MS = 1.6, 5.0     # 지금 왕복이 기준의 1.6배·+5ms 를 넘으면 그 지역은 '막힘' (옮길 곳으로 안 고름)
 TRACE_X, TRACE_MS = 2.0, 8.0         # E: 지금 왕복이 기준의 2배이면서 +8ms 넘게 15초 두 번 → 길 추적 저장
 TRACE_COOLDOWN_S = 1800
-PRIMARY_SHARE = 0.8      # v2.28 가장 빠른 지역 몫 (50개면 40 · 나머지 지역 10) — 11-14·11-17 막힘은 전부 다른 지역, 가장 빠른 지역은 0번
+PRIMARY_SHARE = 0.5      # 가장 빠른 지역 몫. v2.28 0.8 (11-14·11-17 막힘이 전부 다른 지역이라) → 1.0 0.5 (사용자 결정 12-17):
+                         #   그 뒤 3주 동안 A 가 OVH 길 바뀜 3번 (11-30·12-11·12-17) — 12-11 은 A 한 IP 에 40개가 몰려 18개가 한꺼번에 밀림.
+                         #   2ms 와 9ms 는 시청자에게 차이 없음 (12-17 65ms 로 3시간 보낸 라이브도 밀림 0) → 반반으로 한 번에 맞는 수를 줄임
 RTT_HIST_S = 24 * 3600   # v2.28 '평소 왕복' = 이 기간에 잰 값 중 가장 작은 값 (막힌 순간에 잰 값이 평소가 되지 않게 — 11-17 9ms → 65ms 로 오염)
 REBAL_OK_S = 1800        # v2.28 대피했던 지역이 이만큼 계속 정상이면 1분에 하나씩 되돌림
-SICK_S = 1200            # v2.31 한 지역이 이만큼 계속 크게 느리면 잠시 주 지역에서 뺀다 (11-30 17:04 OVH 가 A 로 가는 길을 미국 쪽으로 —
+SICK_S = 1200            # v2.31 한 지역이 → 1.0 한 IP 가 이만큼 계속 크게 느리면 잠시 뺀다 (11-30 17:04 OVH 가 A 로 가는 길을 미국 쪽으로 —
                          #   65ms 로 하루 넘게, 그동안 △ 9건. 평소 왕복은 24시간 최솟값이라 하루가 지나서야 빠져나왔다)
 AWAY_MIN_S = 600         # v2.32 먼 IP 로 대피한 라이브는 최소 이만큼 뒤에 되돌림 (중계기 자동 대피 쉬는 시간 10분 — 그 안에 돌아오면
                          #   다시 막혀도 못 피함. 12-06·07 은 36·50초 만에 돌아옴)
 FAR_KEEP = 6             # v2.31 중계기 파일에 넣는 먼 IP 수 (가까운 지역이 하나뿐일 때 막히면 임시 대피처)
-PROBE_S = 30             # v2.28 라이브가 하나도 없는 지역은 이 간격으로 접속 시간을 재서 상태를 안다
+PROBE_S = 30             # v2.28 라이브가 없는 지역 → 1.0 라이브가 없는 가까운 IP 모두를 이 간격으로 접속 시간을 재서 상태를 안다
+PROBE_WORKERS = 8        # 1.0 IP 여러 곳을 동시에 잼 (하나가 응답 없어도 3초 안에 끝나게)
 MIN_IPS = 4              # 모음이 이보다 적으면 켜기 전에 넉넉히 모은다 (v2.20 — 업데이트 순간 DNS 가 1개만 줘서 50개가 한 IP 로 간 일)
 BOOT_COOLDOWN_S = 600    # 넉넉히 모으기는 이 간격 안에 다시 안 함
 DOH = ("https://dns.google/resolve?name={host}&type=A",            # 구글 공개 DNS (우리 서버 위치 기준으로 답함)
@@ -161,8 +164,10 @@ class IngestPool:
         self._tcp_rtt = tcp_rtt or _tcp_rtt
         self.probe: dict[str, tuple[float, float]] = {}  # IP → (잰 시각, 접속 ms) — 라이브 없는 지역 상태
         self._ok_since: dict[tuple[str, str], float] = {}  # (host:port, 지역 대표 IP) → 계속 정상이 된 시각
-        self._bad_since: dict[tuple[str, str], float] = {}  # v2.31 (host:port, 지역 대표 IP) → 계속 느려진 시각
-        self._sick: set[tuple[str, str]] = set()              # v2.31 잠시 주 지역에서 뺀 지역
+        self._sick: set[tuple[str, str]] = set()              # 1.0: (host:port, IP) — 20분 넘게 크게 느려 잠시 뺀 IP (v2.31 은 지역 단위)
+        self._ip_ok_since: dict[tuple[str, str], float] = {}  # 1.0 (host:port, IP) → 계속 정상이 된 시각
+        self._ip_bad_since: dict[tuple[str, str], float] = {}  # 1.0 (host:port, IP) → 계속 느려진 시각
+        self._track_at = 0.0  # 1.0 마지막으로 IP 상태를 잰 시각 (잰 값이 최근 것인지 가르는 기준)
         self.rebal_reason = ""
         self._away_since: dict[str, float] = {}  # v2.32 라이브 → 먼 IP 에 있는 걸 처음 본 시각
         self._load()
@@ -296,6 +301,14 @@ class IngestPool:
             return {ip: float(e["rtt"]) for ip, e in pool.items() if e.get("ok", True) and e.get("rtt") is not None}
 
     def near(self, host: str, port: int) -> list[str]:
+        """가깝고 빠른 IP 중 지금 쓰는 곳 — 1.0: 20분 넘게 크게 느려 잠시 뺀 IP 는 빼고 (모두 빠지면 그대로 다).
+        12-17: '지역 A' 로 묶인 IP 6곳 중 5곳만 OVH 미국 우회 길(65ms), 74.125.197.134 는 2ms 그대로였는데 지역째 빼서 멀쩡한 IP 도 안 썼다."""
+        raw = self.near_all(host, port)
+        key = f"{host}:{port}"
+        keep = [ip for ip in raw if (key, ip) not in self._sick]
+        return keep or raw
+
+    def near_all(self, host: str, port: int) -> list[str]:
         """가깝고 빠른 IP (v2.22): 가장 빠른 곳의 2배 이내 또는 15ms 이하. 왕복 시간을 아직 모르면 살아 있는 IP 전부.
         가까운 곳이 1곳뿐이어도 먼 곳으로 나누지 않는다 — 분산보다 가깝고 빠른 게 중요 (사용자 결정)."""
         ips = self.healthy(host, port)
@@ -364,14 +377,44 @@ class IngestPool:
                 out[sid] = ip
         return out
 
-    def sick_sids(self, host: str, port: int) -> set[int]:
+    def sick_ips(self, host: str, port: int) -> list[str]:
+        """1.0: 20분 넘게 크게 느려 잠시 뺀 가까운 IP."""
         key = f"{host}:{port}"
-        return {sid for sid, rep in self._reps(host, port).items() if (key, rep) in self._sick}
+        return [ip for ip in self.near_all(host, port) if (key, ip) in self._sick]
+
+    def sick_sids(self, host: str, port: int) -> set[int]:
+        """IP 가 모두 잠시 빠진 지역 (화면 표시용 — 몫 계산은 빠진 IP 를 빼고 남은 IP 로 하므로 따로 0 을 줄 필요 없음)."""
+        key = f"{host}:{port}"
+        st = self.sites(host, port)
+        by: dict[int, list[str]] = {}
+        for ip in self.near_all(host, port):
+            by.setdefault(st.get(ip, 0), []).append(ip)
+        if len(by) < 2:
+            return set()
+        return {sid for sid, ips in by.items() if all((key, ip) in self._sick for ip in ips)}
 
     def far(self, host: str, port: int) -> list[str]:
-        """가까운 IP 가 아닌 살아 있는 IP (평소 왕복 순) — 가까운 지역이 하나뿐일 때 막히면 임시 대피처 (v2.31)."""
-        near, rtt = set(self.near(host, port)), self.rtt_of(host, port)
+        """가까운 IP 가 아닌 살아 있는 IP (평소 왕복 순) — 가까운 지역이 하나뿐일 때 막히면 임시 대피처 (v2.31).
+        1.0: 잠시 뺀 가까운 IP 는 대피처가 아님 (지금 느려서 뺀 곳)."""
+        near, rtt = set(self.near_all(host, port)), self.rtt_of(host, port)
         return sorted((ip for ip in self.healthy(host, port) if ip not in near and ip in rtt), key=lambda ip: rtt[ip])[:FAR_KEEP]
+
+    def now_rtt(self, now: float | None = None) -> dict[str, float]:
+        """1.0: IP → 지금 왕복 ms — 라이브가 붙은 IP 는 중계기 실측(15초), 나머지는 직접 잰 접속 시간 (마지막 재기 기준 75초 안)."""
+        now = (self._track_at or time.time()) if now is None else now
+        try:
+            cur = dict(self.rtt_now_fn() or {})
+        except Exception:  # noqa: BLE001
+            cur = {}
+        for ip, (t, v) in list(self.probe.items()):
+            if ip not in cur and v is not None and now - t < 2 * PROBE_S + 15:
+                cur[ip] = v
+        return cur
+
+    def slow_now(self, host: str, port: int, now: float | None = None) -> set[str]:
+        """1.0: 지금 잰 왕복이 평소의 1.6배·+5ms 를 넘는 IP (옮길 곳으로 안 고름). 모르면 느리다고 보지 않음."""
+        cur, base = self.now_rtt(now), self.rtt_of(host, port)
+        return {ip for ip, v in cur.items() if ip in base and v > max(base[ip] * HEALTHY_X, base[ip] + HEALTHY_MS)}
 
     def targets(self, host: str, port: int, cnt: dict | None = None) -> tuple[dict, dict, dict]:
         """(지역별 붙은 수, 지역별 목표 수, IP→지역) — 가까운 IP 기준."""
@@ -395,14 +438,19 @@ class IngestPool:
         for key in keys:
             host, _, port = key.rpartition(":")
             near = self.near(host, int(port or 0))
-            if near and ip not in near:  # 먼 IP 에 붙어 있음 → 가까운 곳으로 (v2.22)
+            if near and ip not in near:  # 먼 IP · 잠시 뺀 느린 IP 에 붙어 있음 → 가까운 곳으로 (v2.22 · 1.0)
+                return True
+            slow = self.slow_now(host, int(port or 0))
+            ok_near = [x for x in near if x not in slow]  # 1.0: 옮겨 갈 곳은 지금 왕복이 정상인 IP 만 (12-17 자정: 65ms IP 로 9개를 옮김)
+            if ip in slow and any(x != ip for x in ok_near):  # 1.0: 지금 느린 IP → 정상 IP 로
                 return True
             sload, tgt, st = self.targets(host, int(port or 0), cnt)
             mine = st.get(ip, 0)
-            # v2.28 지역 몫 (가장 빠른 지역 80%): 내 지역이 목표보다 1 넘게 많고 목표보다 1 넘게 모자란 지역이 있으면
-            if sload.get(mine, 0) - tgt.get(mine, 0) >= 1 and any(tgt[s] - sload[s] >= 1 for s in sload if s != mine):
+            # v2.28 지역 몫: 내 지역이 목표보다 1 넘게 많고, 목표보다 1 넘게 모자란 지역(지금 정상인 IP 가 있는 곳)이 있으면
+            if sload.get(mine, 0) - tgt.get(mine, 0) >= 1 and any(
+                    tgt[s] - sload[s] >= 1 and any(st.get(x, 0) == s for x in ok_near) for s in sload if s != mine):
                 return True
-            same = [x for x in near if x != ip and st.get(x, 0) == mine]
+            same = [x for x in ok_near if x != ip and st.get(x, 0) == mine]
             if same and cnt.get(ip, 0) - min(cnt.get(x, 0) for x in same) >= 2:
                 return True
         return False
@@ -441,6 +489,8 @@ class IngestPool:
         ips = [ip for ip in near if ip != exclude] or near
         if not ips:
             return None
+        slow = self.slow_now(host, port)  # 1.0: 지금 왕복이 크게 느린 IP 는 고르지 않음 (모두 느리면 그대로)
+        ips = [ip for ip in ips if ip not in slow] or ips
         rtt = self.rtt_of(host, port)
         cnt = self.load()
         cnt.pop(None, None)
@@ -509,11 +559,13 @@ class IngestPool:
             keys = list(self.hosts)
         ips: set[str] = set()
         near: set[str] = set()
+        sick_ips: set[str] = set()
         rtt: dict[str, float] = {}
         for key in keys:
             host, _, port = key.rpartition(":")
             ips.update(self.healthy(host, int(port or 0)))
-            near.update(self.near(host, int(port or 0)))
+            near.update(self.near_all(host, int(port or 0)))
+            sick_ips.update(self.sick_ips(host, int(port or 0)))
             rtt.update(self.rtt_of(host, int(port or 0)))
         used = {ip: n for ip, n in cnt.items() if ip}
         total, mx = sum(used.values()), max(used.values()) if used else 0
@@ -528,13 +580,17 @@ class IngestPool:
             site_of.update(lab)
             sl, tg, st = self.targets(host, int(port or 0), cnt)
             names = {st.get(ip, 0): lab.get(ip) or f"지역 {chr(65 + st.get(ip, 0))}" for ip in self.near(host, int(port or 0))}
-            bad = self.sick_sids(host, int(port or 0))
             for sid, n in sl.items():
                 nm = names.get(sid, f"지역 {chr(65 + sid)}")
-                if sid in bad and len(sl) >= 2:
-                    sick.add(nm)
                 sload[nm] = sload.get(nm, 0) + n
                 starget[nm] = starget.get(nm, 0) + int(round(tg[sid]))
+            # 1.0: IP 가 모두 잠시 빠진 지역 — 남은 라이브 수(1분에 하나씩 비우는 중) · 목표 0 으로 보여 줌
+            for sid in self.sick_sids(host, int(port or 0)):
+                ips_s = [ip for ip in self.near_all(host, int(port or 0)) if st.get(ip, 0) == sid]
+                nm = lab.get(ips_s[0]) if ips_s else f"지역 {chr(65 + sid)}"
+                sick.add(nm)
+                sload[nm] = sload.get(nm, 0) + sum(cnt.get(ip, 0) for ip in ips_s)
+                starget.setdefault(nm, 0)
         # 몰림 판정은 지역 단위 · 목표 몫 기준 (v2.28 — 가장 빠른 지역 80% 는 몰림이 아님): 지역이 1곳이면 판정 안 함
         over = {k: n - starget.get(k, 0) for k, n in sload.items()}
         worst = max(over, key=over.get) if over else None
@@ -546,7 +602,8 @@ class IngestPool:
                 "max": mx, "total": total, "fair": fair, "crowded": crowded,
                 "far_used": sum(n for ip, n in used.items() if near and ip in ips and ip not in near), "rtt": rtt,
                 "site_of": site_of, "site_load": sload, "site_max": smax, "site_target": starget,
-                "crowded_site": worst if crowded else None, "share": self.share, "site_sick": sorted(sick)}
+                "crowded_site": worst if crowded else None, "share": self.share, "site_sick": sorted(sick),
+                "ip_sick": sorted(sick_ips, key=ip_key), "sick_used": sum(n for ip, n in used.items() if ip in sick_ips)}
 
     def check_spikes(self, now: float | None = None) -> list[str]:
         """E (v2.23): 어떤 IP 의 지금 왕복이 기준의 2배이면서 +8ms 넘게 두 번 이어지면 그 길을 추적해 저장 (30분에 한 번).
@@ -593,61 +650,81 @@ class IngestPool:
             log.exception("길 추적 저장 실패")
 
     # ---------------------------------------------------------------- 지역 상태 · 되돌리기 (v2.28)
+    def _probe_many(self, ips: list[str], port: int, now: float) -> None:
+        """1.0: 접속 시간을 여러 IP 에 동시에 잰다 (응답 없는 IP 가 있어도 몇 초 안에 끝나게)."""
+        if not ips:
+            return
+        if len(ips) == 1:
+            self.probe[ips[0]] = (now, self._tcp_rtt(ips[0], port))
+            return
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=min(PROBE_WORKERS, len(ips))) as ex:
+            for ip, v in zip(ips, ex.map(lambda x: self._tcp_rtt(x, port), ips)):
+                self.probe[ip] = (now, v)
+
     def track_sites(self, now: float | None = None) -> None:
-        """지역마다 지금 정상인지: 라이브가 붙은 IP 는 중계기 실측(15초), 라이브가 없는 지역은 PROBE_S 마다 접속 시간을 직접 잰다.
-        계속 정상이 된 시각(되돌릴 때 '30분 넘게 정상')과 계속 느려진 시각(v2.31: 20분 넘으면 잠시 주 지역에서 뺌)을 기억.
+        """IP 마다 지금 정상인지 (1.0 — v2.31 은 지역 단위): 라이브가 붙은 IP 는 중계기 실측(15초), 라이브가 없는 가까운 IP 는
+        모두 PROBE_S 마다 접속 시간을 직접 잰다. 20분 넘게 계속 크게 느린 IP 는 잠시 빼고(그 IP 의 라이브는 1분에 하나씩 옮김),
+        30분 넘게 정상이면 다시 쓴다. 지역은 '30분 넘게 정상' 만 기억 (되돌리기 조건).
         먼 IP 중 가장 빠른 곳도 재 둔다 — 가까운 지역이 하나뿐일 때 막히면 임시 대피처로 (v2.31)."""
         now = time.time() if now is None else now
+        self._track_at = now
         try:
             cur = dict(self.rtt_now_fn() or {})
         except Exception:  # noqa: BLE001
             cur = {}
         with self.lock:
             keys = list(self.hosts)
-
-        def measured(ip: str, port_i: int) -> float | None:
-            if ip in cur:
-                return cur[ip]
-            t, v = self.probe.get(ip, (0.0, None))
-            if now - t >= PROBE_S:
-                v = self._tcp_rtt(ip, port_i)
-                self.probe[ip] = (now, v)
-            return v if v is not None and now - self.probe[ip][0] < 2 * PROBE_S + 15 else None
-
         for key in keys:
             host, _, port = key.rpartition(":")
             port_i = int(port or 0)
-            near, st, base = self.near(host, port_i), self.sites(host, port_i), self.rtt_of(host, port_i)
-            reps = self._reps(host, port_i)
+            raw, base = self.near_all(host, port_i), self.rtt_of(host, port_i)
+            fars = self.far(host, port_i)
+            due = [ip for ip in raw + fars[:1] if ip not in cur and now - self.probe.get(ip, (0.0, None))[0] >= PROBE_S]
+            self._probe_many(due, port_i, now)
+            vals: dict[str, float] = {}
+            for ip in raw:
+                v = cur.get(ip)
+                if v is None:
+                    t, pv = self.probe.get(ip, (0.0, None))
+                    v = pv if pv is not None and now - t < 2 * PROBE_S + 15 else None
+                if v is not None:
+                    vals[ip] = v
+
+            def good(ip: str) -> bool:
+                b = base.get(ip, vals[ip])
+                return vals[ip] <= max(b * HEALTHY_X, b + HEALTHY_MS)
+
             labels = None
-            for sid in sorted({st.get(ip, 0) for ip in near}):
-                ips = [ip for ip in near if st.get(ip, 0) == sid]
-                vals = {ip: cur[ip] for ip in ips if ip in cur}
-                if not vals:
-                    ip = min(ips, key=lambda x: base.get(x, 1e9))
-                    v = measured(ip, port_i)
-                    if v is not None:
-                        vals = {ip: v}
-                ok = bool(vals) and all(v <= max(base.get(ip, v) * HEALTHY_X, base.get(ip, v) + HEALTHY_MS) for ip, v in vals.items())
-                k = (key, reps.get(sid, ips[0]))
-                if ok:
-                    self._ok_since.setdefault(k, now)
-                    self._bad_since.pop(k, None)
-                    if k in self._sick and now - self._ok_since[k] >= REBAL_OK_S:
+            for ip in vals:
+                k = (key, ip)
+                if good(ip):
+                    self._ip_ok_since.setdefault(k, now)
+                    self._ip_bad_since.pop(k, None)
+                    if k in self._sick and now - self._ip_ok_since[k] >= REBAL_OK_S:
                         self._sick.discard(k)
                         labels = labels or self.site_label(host, port_i)
-                        log.warning("유튜브 %s 다시 정상 30분 — 주 지역으로 되돌림 (1분에 하나씩)", labels.get(k[1], k[1]))
-                elif vals:
-                    self._ok_since.pop(k, None)
-                    self._bad_since.setdefault(k, now)
-                    if k not in self._sick and now - self._bad_since[k] >= SICK_S:
+                        log.warning("유튜브 수신 IP %s (%s) 다시 정상 30분 — 다시 씀", ip, labels.get(ip, ""))
+                else:
+                    self._ip_ok_since.pop(k, None)
+                    self._ip_bad_since.setdefault(k, now)
+                    if k not in self._sick and now - self._ip_bad_since[k] >= SICK_S:
                         self._sick.add(k)
                         labels = labels or self.site_label(host, port_i)
-                        log.warning("유튜브 %s 가 %d분 넘게 크게 느림 (지금 %sms · 평소 %sms) — 잠시 주 지역에서 빼고 1분에 하나씩 옮김",
-                                    labels.get(k[1], k[1]), SICK_S // 60, round(max(vals.values()), 1), base.get(k[1]))
-            fars = self.far(host, port_i)
-            if fars:
-                measured(fars[0], port_i)  # 가장 빠른 먼 IP — 대피처 상태
+                        log.warning("유튜브 수신 IP %s (%s) 가 %d분 넘게 크게 느림 (지금 %sms · 평소 %sms) — 잠시 빼고 그 IP 의 라이브는 "
+                                    "1분에 하나씩 옮김", ip, labels.get(ip, ""), SICK_S // 60, round(vals[ip], 1), base.get(ip))
+            # 지역 '30분 넘게 정상' (되돌리기 조건): 지금 쓰는 IP 중 잰 곳이 모두 정상. IP 가 모두 빠진 지역은 그 IP 들로 —
+            # 그래야 IP 들이 30분 정상으로 돌아오는 순간 지역도 30분 정상 (다시 30분 기다리지 않음)
+            near, st, reps = set(self.near(host, port_i)), self.sites(host, port_i), self._reps(host, port_i)
+            for sid in sorted({st.get(ip, 0) for ip in raw}):
+                ips = [ip for ip in raw if st.get(ip, 0) == sid and ip in near] or [ip for ip in raw if st.get(ip, 0) == sid]
+                seen = [ip for ip in ips if ip in vals]
+                k = (key, reps.get(sid, ips[0]))
+                if seen and all(good(ip) for ip in seen):
+                    self._ok_since.setdefault(k, now)
+                elif seen:
+                    self._ok_since.pop(k, None)
 
     def rebalance_pick(self, now: float | None = None) -> str | None:
         """대피 뒤 되돌리기 (v2.28): 목표보다 2개 넘게 많은 지역의 라이브 하나 — 모자란 지역이 30분 넘게 정상일 때만.
@@ -662,11 +739,18 @@ class IngestPool:
             reps = self._reps(host, int(port or 0))
             okd = {s: now - self._ok_since.get((key, reps.get(s, "")), now) for s in sload}
             near = set(self.near(host, int(port or 0)))
-            # v2.31: 막혀서 먼 IP 로 임시 대피한 라이브 — 가까운 지역이 30분 넘게 정상이면 먼저 되돌린다
-            # v2.32: 단, 먼 IP 에 간 지 10분(AWAY_MIN_S)이 지난 라이브만 (언제 갔는지는 1분마다 보며 기억)
             with self.lock:
                 pool = set(self.hosts.get(key, {}))
-            away_now = {lid for lid, ip in peers.items() if ip and ip in pool and ip not in near}
+            # 1.0: 20분 넘게 크게 느려 잠시 뺀 IP 의 라이브 — 정상 지역(30분 넘게)이 있으면 1분에 하나씩, 가장 붐비는 IP 부터
+            sick = {ip for k, ip in self._sick if k == key} - near
+            on_sick = [lid for lid, ip in peers.items() if ip in sick]
+            if on_sick and any(okd[s] >= REBAL_OK_S for s in sload):
+                cnt = self.load()
+                self.rebal_reason = "20분 넘게 크게 느린 IP 에서 정상인 IP 로"
+                return max(sorted(on_sick), key=lambda lid: cnt.get(peers[lid], 0))
+            # v2.31: 막혀서 먼 IP 로 임시 대피한 라이브 — 가까운 지역이 30분 넘게 정상이면 먼저 되돌린다
+            # v2.32: 단, 먼 IP 에 간 지 10분(AWAY_MIN_S)이 지난 라이브만 (언제 갔는지는 1분마다 보며 기억)
+            away_now = {lid for lid, ip in peers.items() if ip and ip in pool and ip not in near and ip not in sick}
             for lid in list(self._away_since):
                 if lid not in away_now and (lid not in peers or peers.get(lid) in pool):
                     self._away_since.pop(lid, None)
@@ -746,6 +830,8 @@ def pick_from_file(load_file: str | Path, host: str, port: int, current: str | N
         cand = [ip for ip in cand if site.get(ip) != site[current]]
     if healthy_only:
         cand = [ip for ip in cand if _healthy_ip(e, ip)]
+    else:  # 1.0: 계획된 옮김·다시 접속도 지금 왕복이 정상인 IP 를 먼저 (모두 느리면 그대로 — 12-17 자정 65ms IP 로 옮김)
+        cand = [ip for ip in cand if _healthy_ip(e, ip)] or cand
     if not cand:
         return None
     sload: dict = {}

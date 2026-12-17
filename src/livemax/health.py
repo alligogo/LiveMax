@@ -2,7 +2,8 @@
 
 판정 기준은 우리 서버 숫자가 아니라 **시청자가 끊김·무음을 겪었을 가능성**:
   ✗ 시청자 영향  — 밀림 crit_s(기본 8초) 이상 · 유튜브 재접속 공백 3초 이상 · 소리 없음 · 입력 없음 10초 이상 · 송출 중단
-  △ 영향 가능    — 밀림 warn_s(기본 5초) 이상 · 재접속 공백 1~3초 · 중계기 멈춤 3초 이상
+  △ 기록        — 밀림 warn_s(기본 5초) 이상 · 재접속 공백 1~3초 · 중계기 멈춤 3초 이상
+                   (1.0 부터 그날 판정은 ✓ — 시청자가 못 느낄 만한 것이라 알림 없이 기록만, 고칠 참고용)
   ✓ 내부 처리    — 그보다 짧은 것 (기록만, 최적화 참고)
   · 우리가 한 일 — 업데이트·재부팅 직후 5분, 일일 재시작 직후 90초 (판정에서 뺌)
 기준 초는 유튜브 '나쁨' 기록과 맞춰 가며 조정 (11-11 19:27 LIVE 5: 9.4초 밀림 → 유튜브 '나쁨').
@@ -20,12 +21,12 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from . import db
+from . import __version__, db
 
 log = logging.getLogger("livemax.health")
 KST = timezone(timedelta(hours=9))
 KEEP_DAYS = 10
-DEFAULTS = {"time_kst": "07:00", "notify_mode": "daily", "warn_s": 5, "crit_s": 8}
+DEFAULTS = {"time_kst": "07:00", "notify_mode": "problem", "warn_s": 5, "crit_s": 8}  # 1.0: 아침 알림은 ✗ 있을 때만 (설정에서 매일로)
 OURS_BOOT_S, OURS_RESTART_S, CLUSTER_S = 300, 90, 90
 SPIKE_X, SPIKE_MS = 2.0, 8.0  # v2.31 '왕복이 튐' = 평소의 2배 이상이면서 +8ms 이상 (길 추적 기준과 같음)
 DRAIN_GAP_S, DRAIN_MIN_N, DRAIN_MIN_LIVES = 180, 10, 5  # v2.30 서버 정리: 같은 IP 짧은 재연결이 3분 안 간격으로 10번·라이브 5개 이상
@@ -269,7 +270,8 @@ def compute(conn, settings: dict, end: float, version: str = "", names: dict | N
 
     rep = {
         "day": datetime.fromtimestamp(end - 1, KST).strftime("%Y-%m-%d"), "from": start, "to": end, "version": version,
-        "verdict": "bad" if bad else "warn" if counted else "ok",
+        "release": __version__,  # 1.0: 공식 버전 이름 (검진 날짜 칸 '업데이트 v1.0')
+        "verdict": "bad" if bad else "ok",  # 1.0: ✗ 가 없으면 ✓ (△ 는 counts.warn 에 기록으로만)
         "avail": avail, "impact_s": round(impact, 1),
         "lives_total": total, "lives_ok": lives_ok, "lives_bad": len(bad_lives), "longest_s": round(longest, 1),
         "episodes": episodes_out,
@@ -313,7 +315,7 @@ def days(conn) -> list[dict]:
     return list(reversed(out))
 
 
-MARK = {"ok": "✓ 정상", "warn": "△ 주의", "bad": "✗ 시청자 영향"}
+MARK = {"ok": "✓ 정상", "warn": "✓ 정상", "bad": "✗ 시청자 영향"}  # "warn" = 1.0 전에 저장된 날 (지금은 ✓ 로 보임)
 
 
 def avail_text(rep: dict) -> str:
@@ -338,7 +340,7 @@ def summary_line(rep: dict) -> str:
     elif c.get("warn"):
         mx = max((float(e.get("max_delay") or 0) if e.get("kind") == "slow" else float(e.get("sec") or 0)
                   for e in ev if e.get("sev") == "warn"), default=0.0)
-        line = f"시청자 영향 없음 · 작은 끊김 {c['warn']}건(최대 {round(mx, 1)}초)" + (
+        line = f"시청자 영향 없음 · 기록 {c['warn']}건(최대 {round(mx, 1)}초)" + (
             f" · 그중 자동 대피 {c['rescued']}" if c.get("rescued") else "") + top
     else:
         line = "시청자 영향 없음 · 끊김 없음"
@@ -362,9 +364,9 @@ def message(rep: dict) -> tuple[str, str]:
         eps = rep.get("episodes") or []
         when = ", ".join(datetime.fromtimestamp(e["ts"], KST).strftime("%H:%M") for e in eps[:3])
         head = (f"{rep['day'][5:]} · ✗ 영향 {rep['lives_bad']}개 · 가장 길게 {rep.get('longest_s')}초"
-                f" · 사건 {len(eps)}번 ({when}) · △ {c['warn']}건")
+                f" · 사건 {len(eps)}번 ({when}) · 기록 {c['warn']}건")
     else:
-        head = f"{rep['day'][5:]} · 시청자 영향 없음 · △ {c['warn']}건" + (f" (자동 대피 {c['rescued']})" if c.get("rescued") else "")
+        head = f"{rep['day'][5:]} · 시청자 영향 없음 · 기록 {c['warn']}건" + (f" (자동 대피 {c['rescued']})" if c.get("rescued") else "")
     lines = [summary_line(rep), head,
              f"서버 {'⚠ ' + ', '.join(rep['warn_server']) if rep['warn_server'] else '✓'} · CPU 평균 {s.get('cpu_avg')}% (최고 {s.get('cpu_max')}%)"]
     if rep["causes"]:
@@ -386,6 +388,11 @@ def message(rep: dict) -> tuple[str, str]:
     return title, "\n".join(lines)
 
 
+def wants_notify(hc: dict, rep: dict) -> bool:
+    """아침 알림을 보낼까 — 1.0: '문제 있을 때만'(기본) = 그날 ✗(시청자 영향)가 있을 때만. △ 기록만 있는 날은 조용히."""
+    return hc.get("notify_mode") == "daily" or rep.get("verdict") == "bad"
+
+
 def run(app, stop: threading.Event) -> None:
     """매일 설정 시각(한국)에 지난 24시간 검진 → 저장 → (설정에 따라) 휴대폰 알림. 서버가 그 시각에 꺼져 있었으면 켜진 뒤 바로."""
     while not stop.wait(30):
@@ -405,7 +412,7 @@ def run(app, stop: threading.Event) -> None:
                 rep["day"] = day
                 store(c, rep)
             log.info("건강검진 %s: %s", day, MARK[rep["verdict"]])
-            if hc["notify_mode"] == "daily" or rep["verdict"] != "ok":
+            if wants_notify(hc, rep):
                 title, body = message(rep)
                 app.notifier.send("health", title, body, dedupe_s=0)
         except Exception:  # noqa: BLE001 — 검진 실패가 송출에 영향 없게

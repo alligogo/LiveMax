@@ -56,7 +56,9 @@ def test_daily_restart_window_and_thresholds(paths, settings):
         _ins(c, end - 4950, "live1", "reconnect", sec=4)  # 재시작 50초 뒤 → 우리가 한 일
         _ins(c, end - 3000, "live2", "slow", sec=10, max_delay=6)  # 5~8초 → △
         rep = health.compute(c, settings, end)
-    assert rep["verdict"] == "warn" and rep["counts"]["ours"] == 1
+    # 1.0: △ 만 있으면 그날은 ✓ (△ 는 counts.warn 에 기록) — 아침 알림도 ✗ 있을 때만
+    assert rep["verdict"] == "ok" and rep["counts"]["warn"] == 1 and rep["counts"]["ours"] == 1
+    assert health.message(rep)[0].startswith("검진 ✓ 정상") and "기록 1건" in health.message(rep)[1]
     settings["health"] = dict(settings.get("health") or {}, warn_s=7)
     with db.session(paths.db) as c:
         rep2 = health.compute(c, settings, end)
@@ -166,7 +168,7 @@ def test_v229_short_reconnects_counted_apart_and_summary_line(paths, settings):
     assert rep["causes"] == {"유튜브 지역 A (2ms대) 서버가 연결을 끊음": 2}
     # v2.30: 한 IP 에 몰린 짧은 재연결 30번(라이브 30개)은 '서버 정리 1번' 으로 묶여 보인다
     hm = health.datetime.fromtimestamp(t, health.KST).strftime("%H:%M")
-    assert rep["summary"] == ("시청자 영향 없음 · 작은 끊김 2건(최대 2.4초) · 원인: 유튜브 지역 A (2ms대) 서버가 연결을 끊음"
+    assert rep["summary"] == ("시청자 영향 없음 · 기록 2건(최대 2.4초) · 원인: 유튜브 지역 A (2ms대) 서버가 연결을 끊음"
                               f" · 유튜브 지역 A (2ms대) 서버 정리 1번({hm} · 라이브 30개 · 모두 0.5초 미만)")
     assert health.message(rep)[1].startswith(rep["summary"])
     with db.session(paths.db) as c:
@@ -250,3 +252,13 @@ def test_v232_two_sites_needs_slow_on_both_and_drain_by_site(paths, settings):
     d = rep["server"]["drains"]
     assert len(d) == 1 and d[0]["lives"] == 11 and d[0]["ips"] == 4 and d[0]["site"] == "지역 B (8ms대)"
     assert "서버 정리 1번" in rep["summary"] and "짧은 재연결" not in rep["summary"]
+
+
+def test_v1_morning_notify_only_on_viewer_impact(settings):
+    """1.0: 기본은 '시청자 끊김(✗) 있을 때만' — △ 기록만 있는 날(verdict ok)은 알림 없음, 매일로 바꾸면 매일."""
+    hc = health.cfg(settings)
+    assert hc["notify_mode"] == "problem"
+    assert not health.wants_notify(hc, {"verdict": "ok"}) and not health.wants_notify(hc, {"verdict": "warn"})
+    assert health.wants_notify(hc, {"verdict": "bad"})
+    assert health.wants_notify({**hc, "notify_mode": "daily"}, {"verdict": "ok"})
+    assert health.MARK["warn"] == "✓ 정상"  # 1.0 전에 저장된 △ 날도 ✓ 로

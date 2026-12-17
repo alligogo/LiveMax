@@ -110,7 +110,7 @@ DEFAULTS: dict[str, Any] = {
     "server_name": "",  # 예: LIVE 1 — 서버가 여러 대일 때 구분 (화면·알림)
     # 건강검진 (v2.19): 매일 이 시각(한국)에 지난 24시간 검사. 알림: daily(매일) | problem(시청자 영향·주의 있을 때만)
     # 밀림 warn_s 초 이상 = △ 영향 가능, crit_s 초 이상 = ✗ 시청자 영향 (유튜브 '나쁨' 기록과 맞춰 가며 조정)
-    "health": {"time_kst": "07:00", "notify_mode": "daily", "warn_s": 5, "crit_s": 8},
+    "health": {"time_kst": "07:00", "notify_mode": "problem", "warn_s": 5, "crit_s": 8},
 }
 
 

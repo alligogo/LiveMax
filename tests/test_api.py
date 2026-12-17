@@ -145,3 +145,17 @@ def test_stopped_live_shows_no_stale_stats(client):
     p.stop("사용자 정지")
     lv = client.get("/api/overview").json()["lives"][0]
     assert lv["bitrate_kbps"] is None and lv["clip"] is None and lv["out_time"] is None
+
+
+def test_v1_viewer_cuts_in_overview(client):
+    """1.0: 카드·미니 관제 '끊김' 은 서버가 준 viewer_cuts (검진 ✗ 기준) — 짧은 재연결은 안 셈."""
+    _ready(client)
+    client.post("/api/lives", headers=ORIGIN, json={"name": "재즈", "channel_id": "ch1", "key_id": "k1",
+                                                  "video_folders": ["Sax After Six"], "audio_folders": ["재즈-색소폰"], "apply": "later"})
+    sup = client.core.supervisor
+    sup._boot_ts = 0.0  # 앱이 막 켜진 5분은 '우리가 한 일' 로 빠지므로 (그 판정은 test_alert_rules 에서)
+    sup.proc("live1")  # 상태는 라이브 프로세스 단위 (송출 중인 라이브는 항상 있음)
+    sup.incident("live1", "reconnect", sec=0.4)   # 짧은 재연결 → 기록만
+    sup.incident("live1", "reconnect", sec=3.6)   # ✗
+    lv = next(x for x in client.get("/api/overview").json()["lives"] if x["id"] == "live1")
+    assert [c["what"] for c in lv["viewer_cuts"]] == ["유튜브 재접속 3.6초"]

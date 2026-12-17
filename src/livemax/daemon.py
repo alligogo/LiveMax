@@ -17,7 +17,7 @@ import signal
 import threading
 import time
 
-from . import channels, cleanup, config, cpuwatch, db, fetcher, health, ingest, logsetup, notify, prefetch, sysmetrics, thumbs, updatecheck
+from . import __version__, channels, cleanup, config, cpuwatch, db, fetcher, health, ingest, logsetup, notify, prefetch, sysmetrics, thumbs, updatecheck
 from .collector import Collector
 from .paths import get_paths
 from .supervisor import Supervisor
@@ -25,6 +25,11 @@ from .supervisor import Supervisor
 log = logging.getLogger("livemax.daemon")
 SWAP_IO_ALERT_PPS = 50  # 스왑 활동 알림 기준: 초당 페이지(4KB) 수, 3분 연속
 
+
+
+def release_name(rel: str = __version__) -> str:
+    """공식 버전 이름: '1.0.0' → '1.0', '1.0.2' → '1.0.2' (화면의 relName 과 같게)."""
+    return rel[:-2] if rel.count(".") == 2 and rel.endswith(".0") else rel
 
 class App:
     def __init__(self):
@@ -129,7 +134,7 @@ class App:
         """라이브 밖의 알림거리: LiveMax 시작, 디스크 부족, 재부팅 필요, 업로드 검증 실패."""
         n = self.notifier
         if not self.stop.wait(20):
-            n.send("system", f"LiveMax 시작 (버전 {self.version})", "서버 또는 LiveMax 가 다시 시작되었습니다. 라이브는 순서대로 복귀합니다")
+            n.send("system", f"LiveMax {release_name()} 시작 ({self.version[:7]})", "서버 또는 LiveMax 가 다시 시작되었습니다. 라이브는 순서대로 복귀합니다")
         flag = self.paths.state / "host" / "reboot-required"
         conn = db.connect(self.paths.db)
         last_ev = (conn.execute("SELECT MAX(id) AS m FROM events").fetchone()["m"] or 0)
@@ -174,7 +179,7 @@ class App:
                              ("ytpool", lambda: self.supervisor.yt_pool.run(self.stop)),
                              ("health", lambda: health.run(self, self.stop))):
             threading.Thread(target=target, name=name, daemon=True).start()
-        log.info("livemaxd %s 시작 (data=%s)", self.version, self.paths.root)
+        log.info("livemaxd %s (%s) 시작 (data=%s)", release_name(), self.version, self.paths.root)
 
         def _gc_later():  # 라이브들이 순서대로 다 올라온 뒤 (부팅 순차 시작이 끝날 즈음)
             if not self.stop.wait(180):
