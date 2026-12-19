@@ -1541,6 +1541,7 @@ async function showSystem() {
         h("div", { class: "row" }, h("a", { class: "btn", href: "/api/system/export" }, "내보내기"), h("button", { class: "btn", onclick: () => imp.click() }, "가져오기"), imp))),
     h("div", {},
       notifyCard(s.notify, card),
+      s.report ? reportCard(s.report, card) : null,
       card("보안",
         h("button", { class: "btn", onclick: () => showChangePassword(false) }, "비밀번호 변경"),
         h("div", { class: "section-title", style: "margin-top:18px" }, "로그인된 기기"),
@@ -1776,6 +1777,54 @@ function renderHealth(root, d) {
       h("summary", {}, `${hKst(t.ts)} · ${t.ip} · 평소 ${t.rtt_base}ms → ${t.rtt_now}ms`),
       h("pre", { class: "hd-pre" }, t.text))))) : null;
   root.replaceChildren(strip, head, evCard, hmCard, trend, srv, ...(trCard ? [trCard] : []));
+}
+
+// 관제 보고 (1.0.2) — 바깥 관제 사이트로 이 서버의 간단한 상태를 보냄. 기본 꺼짐 (꺼 두면 아무것도 안 함)
+function reportCard(r, card) {
+  const cb = h("input", { type: "checkbox" }); cb.checked = !!r.enabled;
+  const enLab = h("label", { class: "check" + (r.enabled ? " on" : ""), style: "margin-bottom:10px" }, cb,
+    h("span", { class: "nm" }, h("b", {}, "관제 보고 켜기"), h("span", { class: "desc" }, r.enabled ? "켜짐 — 정해진 간격마다 보냄" : "꺼짐 — 아무것도 보내지 않음")));
+  cb.addEventListener("change", () => enLab.classList.toggle("on", cb.checked));
+  const urls = h("textarea", { class: "input", rows: 2, placeholder: "https://관제사이트주소/receive (한 줄에 하나, 최대 5곳)", style: "font-family:inherit" });
+  urls.value = (r.urls || []).join("\n");
+  const iv = h("select", { class: "input", style: "max-width:120px" }, [1, 2, 3, 4, 5].map((m) => h("option", { value: m, selected: r.interval_min === m }, `${m}분마다`)));
+  const gz = h("input", { type: "checkbox" }); gz.checked = !!r.gzip;
+  const gzLab = h("label", { class: "check" + (r.gzip ? " on" : "") }, gz, h("span", { class: "nm" }, "압축해서 보내기", h("span", { class: "desc" }, "받는 쪽에서 오류가 나면 끄세요")));
+  gz.addEventListener("change", () => gzLab.classList.toggle("on", gz.checked));
+  const dash = h("input", { class: "input", value: r.dashboard_url || "", placeholder: "https://이 서버 관리 화면 주소 (관제에서 누르면 여기로)" });
+  const key = h("input", { class: "input", type: "password", autocomplete: "off", placeholder: r.has_key ? "비밀키 있음 — 바꿀 때만 입력" : "비밀키 (16자 이상) — 또는 아래 '새 비밀키 만들기'" });
+  const keyOut = h("div");
+  const res = h("div", { class: "small", style: "margin-top:10px" });
+  const showRes = (list) => res.replaceChildren(...(list || []).map((x) => h("div", { style: "margin-top:4px" },
+    x.ok == null ? h("span", { class: "faint" }, "– 아직 안 보냄") : h("b", {}, x.ok ? "✓ 성공" : "✗ 실패"), " ",
+    h("span", { class: "mono faint" }, x.url), x.ok == null ? null : h("span", { class: "faint" },
+      ` · ${fmt.time(x.ts)}` + (x.code ? ` · 응답 ${x.code}` : "") + (x.msg && !x.ok ? ` · ${x.msg}` : "") + (x.bytes ? ` · ${x.bytes}바이트` : "")))));
+  showRes(r.last);
+  const save = async (extra) => {
+    try {
+      const out = await api("PUT", "/api/system/report", { enabled: cb.checked, urls: urls.value, interval_min: Number(iv.value), gzip: gz.checked,
+        dashboard_url: dash.value, key: key.value, ...(extra || {}) });
+      toast(out.message); key.value = "";
+      if (out.new_key) keyOut.replaceChildren(h("p", { class: "msg" }, "새 비밀키 (지금만 보임 — 관제 사이트에 복사): ", h("b", { class: "mono", style: "user-select:all;word-break:break-all" }, out.new_key)));
+      showRes(out.report.last);
+    } catch (e) { toast(e.message, true); }
+  };
+  return card("관제 보고 (선택)",
+    h("p", { class: "small muted", style: "margin-top:0" }, "여러 서버를 한곳에서 볼 관제 사이트가 생기면 켭니다. 보내는 것: 서버 간단 상태 · 라이브 수 · 채널 · 라이브 이름·상태. ",
+      h("b", {}, "스트림 키·비밀번호·썸네일은 보내지 않습니다."), " 꺼 두면 아무것도 보내지 않고 송출에 영향이 없습니다."),
+    enLab,
+    h("label", { class: "field" }, h("span", {}, "보낼 주소"), urls),
+    h("div", { class: "row", style: "gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:10px" }, h("span", {}, "보고 간격"), iv, gzLab),
+    h("label", { class: "field" }, h("span", {}, "이 서버 관리 화면 주소 (선택)"), dash),
+    h("label", { class: "field" }, h("span", {}, "비밀키 (위조 방지 서명)"), key), keyOut,
+    h("div", { class: "row" },
+      h("button", { class: "btn primary", onclick: () => save() }, "저장"),
+      h("button", { class: "btn", onclick: async () => {
+        try { const out = await api("POST", "/api/system/report/test"); toast(out.message, !out.results.every((x) => x.ok)); showRes(out.report.last); } catch (e) { toast(e.message, true); }
+      } }, "테스트 보내기"),
+      h("button", { class: "btn ghost", onclick: () => { if (!r.has_key || confirm("비밀키를 새로 만들까요? 관제 사이트의 비밀키도 바꿔야 합니다.")) save({ gen_key: true, key: "" }); } }, "새 비밀키 만들기")),
+    h("div", { class: "section-title", style: "margin-top:14px" }, "마지막 결과"), res,
+    h("p", { class: "hint" }, `'테스트 보내기'는 꺼져 있어도 지금 한 번 보냅니다 (주소를 먼저 저장). 보고 형식 ${r.schema}판 — 자세한 형식은 저장소 docs/control-report.md.`));
 }
 
 function notifyCard(n, card) {

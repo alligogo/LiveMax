@@ -111,6 +111,8 @@ DEFAULTS: dict[str, Any] = {
     # 건강검진 (v2.19): 매일 이 시각(한국)에 지난 24시간 검사. 알림: daily(매일) | problem(시청자 영향·주의 있을 때만)
     # 밀림 warn_s 초 이상 = △ 영향 가능, crit_s 초 이상 = ✗ 시청자 영향 (유튜브 '나쁨' 기록과 맞춰 가며 조정)
     "health": {"time_kst": "07:00", "notify_mode": "problem", "warn_s": 5, "crit_s": 8},
+    # 관제 보고 (1.0.2, report.py): 기본 꺼짐 — 켜면 interval_min(1~5)분마다 urls 로 간단한 상태를 보냄. 비밀키는 secrets/report.key
+    "report": {"enabled": False, "urls": [], "interval_min": 1, "gzip": True, "dashboard_url": ""},
 }
 
 

@@ -17,7 +17,7 @@ import signal
 import threading
 import time
 
-from . import __version__, channels, cleanup, config, cpuwatch, db, fetcher, health, ingest, logsetup, notify, prefetch, sysmetrics, thumbs, updatecheck
+from . import __version__, channels, cleanup, config, cpuwatch, db, fetcher, health, ingest, logsetup, notify, prefetch, report, sysmetrics, thumbs, updatecheck
 from .collector import Collector
 from .paths import get_paths
 from .supervisor import Supervisor
@@ -84,6 +84,7 @@ class App:
         self.version = os.environ.get("LIVEMAX_VERSION", "dev")
         self.updates = updatecheck.UpdateChecker(self.version)
         self.fetcher = fetcher.Fetcher(self.paths, self.settings)
+        self.reporter = report.Reporter(self.paths, self.settings)  # 관제 보고 (1.0.2) — 기본 꺼짐, 꺼지면 아무것도 안 함
 
     # ---------------------------------------------------------------- 백그라운드 작업
     def _ingest_loop(self) -> None:
@@ -203,7 +204,8 @@ class App:
                              ("telegram", lambda: self.notifier.run_bot(self.stop)),
                              ("peaks", lambda: self.peaks.run(self.stop)),
                              ("ytpool", lambda: self.supervisor.yt_pool.run(self.stop)),
-                             ("health", lambda: health.run(self, self.stop))):
+                             ("health", lambda: health.run(self, self.stop)),
+                             ("report", lambda: self.reporter.run(self.stop))):
             threading.Thread(target=target, name=name, daemon=True).start()
         log.info("livemaxd %s (%s) 시작 (data=%s)", release_name(), self.version, self.paths.root)
 

@@ -27,7 +27,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-from .. import __version__, capacity, catalog, channels, config, db, filenames, health, liquidsoap, notify, secrets, thumbs
+from .. import __version__, capacity, catalog, channels, config, db, filenames, health, liquidsoap, notify, report, secrets, thumbs
 from ..config import ConfigError, Live, live_from_dict
 from ..state import read_json
 from . import auth
@@ -583,6 +583,21 @@ def create_app(core) -> FastAPI:  # core = daemon.App
                 "/라이브 18 — 라이브 하나 자세히\n(읽기 전용 — 조작은 사이트에서)")
 
     notifier.answer = _tg_answer
+
+    # 관제 보고 (1.0.2): 화면과 같은 계산(overview_data)으로 — 보고 상태와 화면 상태가 어긋나지 않게. 꺼져 있으면 부르지도 않음
+    reporter = getattr(core, "reporter", None) or report.Reporter(paths, settings)
+    core.reporter = reporter
+
+    def _report_source() -> dict:
+        with db.session(paths.db) as c:
+            return overview_data(c)
+    reporter.source = _report_source
+
+    def _report_view() -> dict:
+        c = report.cfg(settings)
+        return {"enabled": bool(c["enabled"]), "urls": c["urls"], "interval_min": c["interval_min"], "gzip": bool(c["gzip"]),
+                "dashboard_url": c["dashboard_url"], "has_key": report.key_file(paths).exists(), "schema": report.SCHEMA,
+                "last": reporter.status()}
 
     @app.get("/api/overview")
     def overview(request: Request):
@@ -1198,6 +1213,7 @@ def create_app(core) -> FastAPI:  # core = daemon.App
                          for r in conn.execute("SELECT * FROM sessions ORDER BY last_seen DESC").fetchall()],
             "attempts": [dict(r) for r in conn.execute("SELECT ts, ip, username, success FROM login_attempts ORDER BY ts DESC LIMIT 30").fetchall()],
             "update_requested": (paths.state / "update.request").exists(),
+            "report": _report_view(),
             "update_last": _update_last(),
             "update_check": _update_check(),
             "notify": _notify_view(),
@@ -1311,6 +1327,71 @@ def create_app(core) -> FastAPI:  # core = daemon.App
         db.add_event(request.state.conn, "info", "web", "알림 설정 변경" + (" (토큰 교체)" if tok else ""))
         extra = "".join(x for x in (f" (Pushbullet 계정: {who})" if who else "", f" (텔레그램 봇: {tg_who})" if tg_who else ""))
         return {"ok": True, "message": f"저장했습니다{extra}", "notify": _notify_view()}
+
+    @app.put("/api/system/report")
+    def report_settings(request: Request, b: dict = Body(default={})):
+        """관제 보고 설정 (1.0.2). 비밀키는 secrets/report.key — 새로 만들면 이번 응답에서 한 번만 보여 줌."""
+        c = dict(report.cfg(settings))
+        if "urls" in b:
+            raw = b["urls"] if isinstance(b["urls"], list) else str(b["urls"] or "").splitlines()
+            urls = [str(u).strip() for u in raw if str(u).strip()]
+            if len(urls) > report.MAX_URLS:
+                return err(f"보낼 곳은 {report.MAX_URLS}곳까지입니다")
+            for u in urls:
+                bad = report.check_url(u)
+                if bad:
+                    return err(bad)
+            c["urls"] = urls
+        if "interval_min" in b:
+            try:
+                v = int(b["interval_min"])
+            except (TypeError, ValueError):
+                return err("보고 간격은 1~5분입니다")
+            if not 1 <= v <= 5:
+                return err("보고 간격은 1~5분입니다")
+            c["interval_min"] = v
+        if "gzip" in b:
+            c["gzip"] = bool(b["gzip"])
+        if "dashboard_url" in b:
+            d = str(b["dashboard_url"] or "").strip()
+            if d and report.check_url(d):
+                return err("이 서버 관리 화면 주소는 https:// 로 시작해야 합니다")
+            c["dashboard_url"] = d
+        new_key = ""
+        k = str(b.get("key") or "").strip()
+        if b.get("gen_key"):
+            import secrets as _pysecrets
+
+            new_key = _pysecrets.token_urlsafe(32)
+            secrets.write_secret(report.key_file(paths), new_key)
+        elif k:
+            if not 16 <= len(k) <= 200 or not k.isascii() or any(ch.isspace() for ch in k):
+                return err("비밀키는 공백 없는 16~200자 영문·숫자로 입력하세요")
+            secrets.write_secret(report.key_file(paths), k)
+        elif b.get("clear_key"):
+            report.key_file(paths).unlink(missing_ok=True)
+        if "enabled" in b:
+            if b["enabled"] and not c["urls"]:
+                return err("보낼 주소를 먼저 입력하세요")
+            c["enabled"] = bool(b["enabled"])
+        save = {x: c[x] for x in report.DEFAULTS}
+        config.save_settings_override(paths, ["report"], save)
+        settings["report"] = save  # 바로 적용 (재시작 없이)
+        db.add_event(request.state.conn, "info", "web", "관제 보고 설정 변경 (" + ("켜짐" if save["enabled"] else "꺼짐") + ")")
+        out = {"ok": True, "message": "저장했습니다", "report": _report_view()}
+        if new_key:
+            out["new_key"] = new_key
+            out["message"] = "새 비밀키를 만들었습니다 — 지금 한 번만 보여 드리니 관제 사이트 설정에 복사해 두세요"
+        return out
+
+    @app.post("/api/system/report/test")
+    def report_test():
+        """'테스트 보내기' — 켜짐/꺼짐과 상관없이 지금 한 번 (주소가 있으면). 결과는 설정 화면 '마지막 결과' 에도."""
+        if not report.cfg(settings)["urls"]:
+            return err("보낼 주소를 먼저 입력하고 저장하세요")
+        res = reporter.send_now()
+        ok = sum(1 for r in res if r["ok"])
+        return {"ok": True, "message": f"{len(res)}곳 중 {ok}곳 성공", "results": res, "report": _report_view()}
 
     @app.post("/api/system/notify/telegram/connect")
     def telegram_connect(request: Request, b: dict = Body(default={})):
