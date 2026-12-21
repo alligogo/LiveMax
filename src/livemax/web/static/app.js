@@ -886,7 +886,11 @@ async function openLiveEditor(lv) {
     media[kind].folders.forEach((f) => {
       const cb = h("input", { type: "checkbox", value: f.name });
       cb.checked = selected.includes(f.name);
-      const lab = h("label", { class: "check" + (cb.checked ? " on" : "") }, cb, h("span", { class: "nm" }, f.name), h("span", { class: "ct" }, `${f.count}`));
+      // 비디오는 맨 앞 영상의 작은 썸네일, 이름이 길어 잘려도 마우스를 올리면 전체 이름이 보인다
+      const pic = kind !== "video" ? null : f.thumb
+        ? cimg(`/api/thumbs/${encodeURIComponent(f.name)}/${encodeURIComponent(f.thumb.name)}?v=${f.thumb.v || 0}`, "fthumb", "lf")
+        : h("span", { class: "fthumb none" }, ico("film"));
+      const lab = h("label", { class: "check" + (cb.checked ? " on" : ""), title: `${f.name} (${f.count}개)` }, cb, pic, h("span", { class: "nm" }, f.name), h("span", { class: "ct" }, `${f.count}`));
       cb.addEventListener("change", () => lab.classList.toggle("on", cb.checked));
       box.append(lab);
     });

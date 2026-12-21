@@ -53,6 +53,24 @@ def test_create_live_masks_key(client):
     assert client.delete("/api/media/video/Sax After Six", headers=ORIGIN).status_code == 400
 
 
+def test_video_folder_preview_thumb(client, paths):
+    """라이브 설정 미리보기: 비디오 폴더는 썸네일이 있는 맨 앞 영상, 음악 폴더·썸네일 없는 폴더는 None."""
+    _ready(client)
+    d = paths.kind_root("video") / "Sax After Six"
+    for n in ("1.mp4", "2.mp4", "10.mp4"):
+        (d / n).write_bytes(b"x")
+    f = client.get("/api/media/video").json()["folders"][0]
+    assert f["thumb"] is None  # 아직 썸네일 없음
+    from livemax import thumbs
+    for n in ("2.mp4", "10.mp4"):
+        t = thumbs.thumb_path(paths, "Sax After Six", n)
+        t.parent.mkdir(parents=True, exist_ok=True)
+        t.write_bytes(b"jpg")
+    f = client.get("/api/media/video").json()["folders"][0]
+    assert f["thumb"]["name"] == "2.mp4" and f["thumb"]["v"] > 0  # 1.mp4 는 썸네일이 없어 다음 것
+    assert client.get(f"/api/thumbs/Sax After Six/2.mp4?v={f['thumb']['v']}").status_code == 200
+    assert client.get("/api/media/audio").json()["folders"][0]["thumb"] is None
+
 def test_create_live_requires_folders_and_key(client):
     _ready(client)
     r = client.post("/api/lives", headers=ORIGIN, json={"name": "x", "channel_id": "ch1", "key_id": "k1", "video_folders": [], "audio_folders": ["재즈-색소폰"]})

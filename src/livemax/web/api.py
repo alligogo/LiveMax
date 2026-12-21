@@ -225,6 +225,14 @@ def create_app(core) -> FastAPI:  # core = daemon.App
                     return {"folder": folder, "name": p.name, "v": v}
         return None
 
+    def _folder_thumb(folder: str, files: list) -> dict | None:
+        """라이브 설정의 비디오 폴더 미리보기: 썸네일이 있는 맨 앞 영상 (앞에서 몇 개만 본다)."""
+        for p in files[:5]:
+            v = _thumb_v(folder, p.name)
+            if v:
+                return {"name": p.name, "v": v}
+        return None
+
     def _key_label(lv: Live) -> str:
         ch = chstore.get(lv.channel_id) if lv.channel_id else None
         k = ch.key(lv.key_id) if ch else None
@@ -844,6 +852,7 @@ def create_app(core) -> FastAPI:  # core = daemon.App
                         pass
             folders.append({"name": f, "count": len(files), "size": sum(p.stat().st_size for p in files),
                             "formats": sorted(fmts),
+                            "thumb": _folder_thumb(f, files) if kind == "video" else None,
                             "used_by": usage.get(f, []),
                             "pending": len([p for p in pend.iterdir() if p.is_file()]) if pend.is_dir() else 0})
         rej = [{"id": r["id"], "ts": r["ts"], "folder": r["folder"], "name": r["name"], "reasons": json.loads(r["reasons"])}
