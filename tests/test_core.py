@@ -21,7 +21,8 @@ def test_store_auto_assigns_id_port_slot(paths, settings):
     assert a.harbor_port != b.harbor_port and a.restart_slot != b.restart_slot
     st.delete("live1")
     c = st.new("C")
-    assert c.id == "live1" and c.harbor_port == a.harbor_port  # 빈 번호 재사용
+    # 1.0.4: 번호는 다시 쓰지 않는다 (옛 기록·음악 묶음 흔적이 섞이지 않게). 포트·재시작 칸은 빈 것을 다시 씀
+    assert c.id == "live3" and c.harbor_port == a.harbor_port and c.restart_slot == a.restart_slot
 
 
 def test_restart_times_are_staggered(settings):

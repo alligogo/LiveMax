@@ -59,7 +59,7 @@ def _f(cfg: dict, key: str, default: float) -> float:
 def compute(cfg: dict, live_bitrates_kbps: list[int], month_tx_bytes: float | None, current_tx_mbps: float | None,
             cpu_used_pct: float | None, mem_used_mb: float | None, mem_total_mb: float | None,
             now: datetime | None = None, live_cpu: list[float] | None = None, running: int | None = None,
-            cores: int | None = None) -> Capacity:
+            cores: int | None = None, music_mb: float | None = None, music_n: int = 0, group_max: int = 10) -> Capacity:
     """live_bitrates_kbps: 켜 둔 라이브들의 영상 비트레이트. running: 그중 실제 송출 중인 수 (실측 나눗셈용).
     live_cpu: 송출 중인 라이브별 CPU (코어 1개 대비 %, ffmpeg+Liquidsoap+중계기). cpu_used_pct: 서버 전체 CPU %."""
     now = now or datetime.now(timezone.utc)
@@ -83,6 +83,11 @@ def compute(cfg: dict, live_bitrates_kbps: list[int], month_tx_bytes: float | No
         reserve = _f(cfg, "mem_reserve_mb", 700)
         base = _f(cfg, "mem_base_mb", 550)
         per_mem = (mem_used_mb - base) / running if running else _f(cfg, "mem_per_live_mb", 150)
+        if running and music_mb and music_n > 0:
+            # 1.0.4: 음악 묶음(채널마다 1개, 라이브 group_max 개까지 함께 씀 — 1개당 약 180MB)은 따로 뺀다. 안 빼면 라이브가 적을 때
+            # 그 몇 개가 묶음 전체를 떠안아 라이브당이 크게 잡혔다 (12-21 라이브 1개: 257MB → '1080p 24개', 50개일 땐 61MB).
+            # 라이브 1개 몫 = ffmpeg·중계기 몫 + 묶음 1개를 group_max 개가 나눠 쓰는 몫
+            per_mem = (mem_used_mb - base - music_mb) / running + (music_mb / music_n) / max(1, int(group_max))
         per_mem = min(max(per_mem, 60.0), 1000.0)
         pending = (n - running) * per_mem  # 켜 두었지만 아직 안 올라온 라이브 몫
         room = mem_total_mb - reserve - mem_used_mb - pending

@@ -162,11 +162,19 @@ class Collector:
             avg = lambda i: sum((x[i] or 0) for x in win) / n  # noqa: E731
             audio = float(self.settings["capacity"].get("audio_kbps", 128))
             kbps = [max(500.0, float(snap[lid].get("kbps_in") or 5128) - audio) for lid in planned]
+            mm = getattr(self, "music_mem", None) or {}
             cap = capacity.compute(self.settings["capacity"], kbps, month_tx, avg(3), avg(1), avg(2), mem_total,
-                                   live_cpu=[self.per_live.get(lid, {}).get("cpu") for lid in planned], running=running)
+                                   live_cpu=[self.per_live.get(lid, {}).get("cpu") for lid in planned], running=running,
+                                   music_mb=mm.get("mb"), music_n=int(mm.get("n") or 0), group_max=self._group_max())
             self.day_low.update(config.day_start(self.settings, now), capacity.max_guess(cap, len(planned)), now)
         except Exception:  # noqa: BLE001 — 표시용 숫자가 수집을 막지 않게
             log.debug("최소기준 계산 실패", exc_info=True)
+
+    def _group_max(self) -> int:
+        try:
+            return int(self.sup.group_max())
+        except Exception:  # noqa: BLE001
+            return 10
 
     PROC_EVERY_S = 300
 
@@ -199,6 +207,8 @@ class Collector:
                     rss.append(r)
                 if a is not None:
                     ages.append(a)
+            if kind == "music":  # 1.0.4: '추가 가능' 메모리 계산이 음악 묶음 몫을 따로 빼도록 (5분마다 갱신)
+                self.music_mem = {"n": len(rss), "mb": round(sum(rss), 1)} if rss else None
             if cpus:
                 rows.append((now, kind, len(pids), round(sum(cpus) / len(cpus), 2), round(sum(rss) / len(rss), 1) if rss else None,
                              round(max(ages) / 3600, 1) if ages else None))

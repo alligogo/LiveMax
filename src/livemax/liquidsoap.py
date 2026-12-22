@@ -272,7 +272,9 @@ members_path = @MEMBERS@
 silence_file = @SILENCE@
 
 # 라이브 하나의 음악: 재생 목록 + 중복방지 + '다음 곡' 기록 (라이브별 스크립트 render 와 같은 동작)
-def mk_base(m) =
+# alive (1.0.4): 목록에서 빠지면 false. 음악 쪽은 자기 시계(음악 시계)로 돌아서 출력을 꺼도 계속 돌았다 → 빠진 항목이
+# 같은 번호 새 라이브의 '지금 곡' 파일을 10초마다 무음으로 덮어씀 (12-21 live2). 이제 빠지면 아무것도 안 쓰고 소리도 멈춘다.
+def mk_base(m, alive) =
   history = ref([])
   rejects = ref(0)
   def library_size() =
@@ -290,17 +292,19 @@ def mk_base(m) =
       rejects := 0
       h = list.add(uri, history())
       history := if list.length(h) > m.norepeat then list.prefix(m.norepeat, h) else h end
-      file.write(data=json.stringify({file=uri, at=time()}), m.next)
+      if alive() then file.write(data=json.stringify({file=uri, at=time()}), m.next) end
       true
     end
   end
   music = playlist(id=m.id ^ "_pl", mode=m.mode, loop=m.loop, reload_mode="watch", check_next=not_recent, m.m3u)
   silence = single(id=m.id ^ "_silence", silence_file)
   # track_sensitive=false: 음악이 준비되는 즉시 무음에서 넘어간다
-  fallback(id=m.id ^ "_fallback", track_sensitive=false, [music, silence])
+  radio = fallback(id=m.id ^ "_fallback", track_sensitive=false, [music, silence])
+  # 목록에서 빠지면 아무것도 내주지 않는다 (곡을 더 읽지 않음)
+  switch(id=m.id ^ "_gate", track_sensitive=false, [({alive()}, radio)])
 end
-def on_new_track(m) =
-  fun (md) -> begin
+def on_new_track(m, alive) =
+  fun (md) -> if alive() then
     np = json.stringify({live=m.live, file=md["filename"], title=md["title"], artist=md["artist"], started=time()})
     file.write(data=np, m.np)
     # 음악 로그 화면용 '어떤 곡이 나왔나' 한 줄 (v2.17)
@@ -310,18 +314,26 @@ def on_new_track(m) =
 end
 # 그대로 내보내기 (기본 — AAC 를 디코딩 없이)
 def mk_copy(m) =
-  radio = source.on_track(mk_base(m), on_new_track(m))
+  alive = ref(true)
+  radio = source.on_track(mk_base(m, alive), on_new_track(m, alive))
 @TAIL@  out = output.harbor(@ENC_COPY@, id=m.id ^ "_out", port=m.port, mount=m.mount,
     format="audio/aac", fallible=true, radio)
-  fun () -> out.shutdown()
+  fun () -> begin
+    alive := false
+    out.shutdown()
+  end
 end
 # 크로스페이드 (이 라이브만 디코딩·섞기·AAC 재인코딩)
 def mk_xf(m) =
-  radio = crossfade(id=m.id ^ "_xf", duration=m.cf + 2., fade_in=m.cf, fade_out=m.cf, mk_base(m))
-  radio = source.on_track(radio, on_new_track(m))
+  alive = ref(true)
+  radio = crossfade(id=m.id ^ "_xf", duration=m.cf + 2., fade_in=m.cf, fade_out=m.cf, mk_base(m, alive))
+  radio = source.on_track(radio, on_new_track(m, alive))
 @TAIL@  out = output.harbor(@ENC_XF@, id=m.id ^ "_out", port=m.port, mount=m.mount,
     format="audio/aac", fallible=true, radio)
-  fun () -> out.shutdown()
+  fun () -> begin
+    alive := false
+    out.shutdown()
+  end
 end
 
 # 1초마다 목록을 읽어: 빠진 항목은 내리고, 새 항목은 올린다. 이미 도는 항목은 건드리지 않는다

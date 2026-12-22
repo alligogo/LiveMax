@@ -265,6 +265,15 @@ def create_app(core) -> FastAPI:  # core = daemon.App
             _MEDIA_TOT.update(t=now, v=v)
         return _MEDIA_TOT["v"]
 
+    def _music_mem() -> dict:
+        """음악 묶음 메모리 (수집기가 5분마다 잰 값) — '추가 가능' 메모리 계산에서 따로 빼려고 (1.0.4)."""
+        mm = getattr(core.collector, "music_mem", None) or {}
+        try:
+            gmax = int(sup.group_max())
+        except Exception:  # noqa: BLE001
+            gmax = 10
+        return {"music_mb": mm.get("mb"), "music_n": int(mm.get("n") or 0), "group_max": gmax}
+
     def overview_data(conn) -> dict:
         snap = sup.snapshot()
         lives = [live_view(lv, snap) for lv in store.all()]
@@ -280,7 +289,8 @@ def create_app(core) -> FastAPI:  # core = daemon.App
                                sysd.get("month_tx_bytes"), sysd.get("net_tx_mbps"), sysd.get("cpu_pct"),
                                (sysd.get("mem_used_mb") + (sysd.get("swap_used_mb") or 0)) if sysd.get("mem_used_mb") is not None else None,
                                sysd.get("mem_total_mb"),
-                               live_cpu=[lv["cpu"] for lv in on_air if lv.get("cpu")], running=len(on_air))
+                               live_cpu=[lv["cpu"] for lv in on_air if lv.get("cpu")], running=len(on_air),
+                               **_music_mem())
         # 안전장치: 설정한 최대 칸까지 남은 칸보다 많이 '추가 가능'으로 보이지 않게 (4K 는 2칸)
         used, n1080, n4k = _slots(conn, lives)
         left = max(0, _max_lives() - used)
@@ -801,13 +811,26 @@ def create_app(core) -> FastAPI:  # core = daemon.App
         srv = config.server_name(settings)
         return lab[len(srv) + 3:] if srv and lab.startswith(srv + " · ") else lab
 
+    def _line_ts(ln: str) -> float | None:
+        """Liquidsoap 로그 줄 앞의 시각 (서버 시계 그대로 찍힘 — 이 프로세스도 같은 시계)."""
+        try:
+            return time.mktime(time.strptime(ln[:19], "%Y/%m/%d %H:%M:%S"))
+        except (ValueError, OverflowError):
+            return None
+
     def _group_log_view(text: str, live_id: str, members: list[str], lines: int) -> str:
         me = _short_label(live_id)
+        lv = sup.store.get(live_id)
+        born = float(getattr(lv, "created_at", 0) or 0)  # 1.0.4: 같은 번호의 옛 라이브 기록은 빼고 (이 라이브를 만든 뒤 줄만)
         out = []
         for ln in text.splitlines():
             ids = {m.group(1) for m in _SRC_RE.finditer(ln)}
             if ids and live_id not in ids:
                 continue
+            if ids and born:
+                t = _line_ts(ln)
+                if t is not None and t < born - 2:
+                    continue
             ln = _TRACK_RE.sub("", ln)  # 곡 시작 줄은 '▶ 제목' 만
             if "[group:" in ln:
                 for en, kr in _GROUP_KR:

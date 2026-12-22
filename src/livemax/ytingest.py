@@ -140,6 +140,15 @@ def _norm(res) -> tuple[bool, float | None, bool | None]:
     return bool(res), None, None
 
 
+
+def _round_keep_total(d: dict[str, float]) -> dict[str, int]:
+    """소수 몫을 정수로: 합계(반올림)는 지키고, 남는 1개씩은 소수점이 큰 쪽부터 (같으면 앞 지역 — 빠른 지역이 앞)."""
+    base = {k: int(v) for k, v in d.items()}
+    left = int(round(sum(d.values()))) - sum(base.values())
+    for k in sorted(d, key=lambda k: -(d[k] - int(d[k])))[:max(0, left)]:
+        base[k] += 1
+    return base
+
 class IngestPool:
     def __init__(self, paths: Paths, peers_fn=None, resolve=None, tls_ok=None, cafile: str | None = None, doh=None,
                  sleep=time.sleep, tracer=None, tcp_rtt=None, share: float = PRIMARY_SHARE):
@@ -572,7 +581,7 @@ class IngestPool:
         # 심하게 몰림 (v2.21): 유튜브가 준 IP 로 고르게 나눈 수보다 눈에 띄게 많을 때만. IP 가 적은 건 유튜브가 정하는 일이라 경고 안 함
         site_of: dict[str, str] = {}
         sload: dict[str, int] = {}
-        starget: dict[str, int] = {}
+        starget_f: dict[str, float] = {}
         sick: set[str] = set()
         for key in keys:
             host, _, port = key.rpartition(":")
@@ -583,14 +592,16 @@ class IngestPool:
             for sid, n in sl.items():
                 nm = names.get(sid, f"지역 {chr(65 + sid)}")
                 sload[nm] = sload.get(nm, 0) + n
-                starget[nm] = starget.get(nm, 0) + int(round(tg[sid]))
+                starget_f[nm] = starget_f.get(nm, 0.0) + float(tg[sid])
             # 1.0: IP 가 모두 잠시 빠진 지역 — 남은 라이브 수(1분에 하나씩 비우는 중) · 목표 0 으로 보여 줌
             for sid in self.sick_sids(host, int(port or 0)):
                 ips_s = [ip for ip in self.near_all(host, int(port or 0)) if st.get(ip, 0) == sid]
                 nm = lab.get(ips_s[0]) if ips_s else f"지역 {chr(65 + sid)}"
                 sick.add(nm)
                 sload[nm] = sload.get(nm, 0) + sum(cnt.get(ip, 0) for ip in ips_s)
-                starget.setdefault(nm, 0)
+                starget_f.setdefault(nm, 0.0)
+        # 1.0.4: 목표는 합이 실제 라이브 수가 되게 반올림 (라이브 1개 = 0.5 · 0.5 를 각각 반올림하면 '목표 0 · 0' 이었음)
+        starget = _round_keep_total(starget_f)
         # 몰림 판정은 지역 단위 · 목표 몫 기준 (v2.28 — 가장 빠른 지역 80% 는 몰림이 아님): 지역이 1곳이면 판정 안 함
         over = {k: n - starget.get(k, 0) for k, n in sload.items()}
         worst = max(over, key=over.get) if over else None

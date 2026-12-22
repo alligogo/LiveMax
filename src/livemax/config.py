@@ -386,10 +386,51 @@ class LiveStore:
         except FileNotFoundError:
             return None
 
+    def _seq_file(self) -> Path:
+        return self.paths.state / "live_seq"
+
+    def _last_used(self) -> int:
+        """지금까지 쓴 가장 큰 라이브 번호 (지운 라이브 포함). 1.0.4 전 서버는 기록 파일이 없으니 DB 에 남은 기록으로 찾는다."""
+        try:
+            return int(self._seq_file().read_text().strip() or 0)
+        except (OSError, ValueError):
+            pass
+        best = 0
+        try:
+            import sqlite3
+
+            c = sqlite3.connect(f"file:{self.paths.db}?mode=ro", uri=True, timeout=5)
+            try:
+                for t in ("incidents", "restarts", "metrics_live_hourly", "metrics_live", "events"):
+                    try:
+                        for (lid,) in c.execute(f"SELECT DISTINCT live_id FROM {t} WHERE live_id LIKE 'live%'"):
+                            m = LIVE_ID_RE.match(lid or "")
+                            if m:
+                                best = max(best, int(m.group(1)))
+                    except sqlite3.Error:
+                        continue
+            finally:
+                c.close()
+        except Exception:  # noqa: BLE001 — DB 가 없어도 새 라이브는 만들 수 있어야 함
+            pass
+        return best
+
     def new(self, name: str) -> Live:
+        """번호는 다시 쓰지 않는다 (1.0.4): 지운 라이브의 번호를 새 라이브가 받으면 옛 기록(음악 묶음 로그·사건·재시작 기록)과
+        음악 묶음에 하루 남는 옛 항목이 새 라이브 화면에 섞였다 (12-21 live2 'assets | silence_10s'). 9999 를 다 쓰면 빈 번호."""
         lives = self.all()
         used_n = {lv.number for lv in lives}
-        n = next(i for i in range(1, 10000) if i not in used_n)
+        n = max([self._last_used(), *used_n, 0]) + 1
+        if n > 9999:
+            n = next(i for i in range(1, 10000) if i not in used_n)
+        try:
+            f = self._seq_file()
+            f.parent.mkdir(parents=True, exist_ok=True)
+            tmp = f.with_suffix(".tmp")
+            tmp.write_text(str(n))
+            tmp.replace(f)
+        except OSError:
+            pass
         used_ports = {lv.harbor_port for lv in lives}
         base = int(self.settings["harbor_port_base"])
         port = next(p for p in range(base, base + 5000) if p not in used_ports and p != int(self.settings["dashboard"]["port"]))
